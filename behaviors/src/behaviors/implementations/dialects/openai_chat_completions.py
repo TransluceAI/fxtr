@@ -23,17 +23,19 @@ Rendering notes:
   removed by adaptation when None. Adaptation also clears `ToolMessage.is_error` (failures are
   conveyed in the result text).
 - Reasoning arrives either as the `reasoning_content` (vLLM/sglang) or `reasoning` (OpenRouter)
-  string, surfaced as `full` `ContentReasoning` with no state, or, in the `openrouter` variant,
+  string, surfaced as a `ContentReasoning` with that `reasoning` and no state, or, in the
+  `openrouter` variant,
   as OpenRouter's `reasoning_details` entries, which carry what the upstream provider needs echoed
   back: a signed thinking text (`reasoning.text` with `signature`, format `anthropic-claude-v1`),
   a summary followed by an encrypted item (`reasoning.summary` + `reasoning.encrypted`, format
   `openai-responses-v1`), or plain text with no signature (format `unknown`). Plain text is
   literal reasoning. The rest becomes one `ContentReasoning` per run of entries sealed by a
   signature or encrypted data, its text the entries' text and its state the entries themselves
-  with the model that produced them (`OpenRouterReasoning`); its form is `full` when the run
-  begins with `reasoning.text` and `summary` otherwise. The native array is assembled first and
-  kept whole (`_ReasoningDetails`: streamed fragments merged by type and `index`, or `id`, a
-  buffered array taken as it is). Entries complete in order: the upstream providers stream
+  with the model that produced them (`OpenRouterReasoning`); the text is the block's `reasoning`
+  when the run begins with `reasoning.text`, and its `summary` otherwise. The native array is
+  assembled first and kept whole (`_ReasoningDetails`: streamed fragments merged by type and
+  `index`, or `id`, a buffered array taken as it is). Entries complete in order: the upstream
+  providers stream
   reasoning as sequential blocks and OpenRouter relays them so, which means the fragments of one
   entry arrive together and the next entry, content, a tool call, the finish or the end of the
   stream completes the entries before it. That is when a sealed run's state is emitted
@@ -44,9 +46,9 @@ Rendering notes:
   variant, as the assistant message's `reasoning_details`, unmodified. That variant accepts only
   such state, and only from the model the request names (`accepts_reasoning_state`); the
   standard variant accepts none. Adaptation removes the rest before rendering
-  (`adaptation.drop_foreign_reasoning`); a block without state is sent as literal reasoning when
-  its form is `full`, and otherwise removed by adaptation too, since this dialect cannot carry a
-  summary or a redaction.
+  (`adaptation.drop_foreign_reasoning`). From a block without state, the model's own reasoning is
+  sent as literal reasoning, and adaptation removes a summary or a redaction, since this dialect
+  cannot carry either.
 - Cache breakpoints (`CacheableContentText`) are forwarded as Anthropic-style `cache_control`
   on content parts only when `forward_cache_control=True` (e.g. OpenRouter serving Anthropic
   models); breakpoints on tool definitions have no compatible representation and are always
@@ -71,6 +73,7 @@ from behaviors.implementations.dialects._common import (
     ToolNames,
     apply_declared_defaults,
     apply_dialect_extras,
+    claim_stream_field,
     flattened_description,
     merge_provider_params,
     same_openrouter_model,
@@ -88,10 +91,10 @@ from behaviors.implementations.dialects._openai_common import (
 from behaviors.implementations.dialects.adaptation import (
     AdaptedRequestBuilder,
     clear_tool_error_flags,
-    drop_assistant_blocks,
     drop_breakpoints,
     drop_foreign_extras,
     drop_foreign_reasoning,
+    drop_stateless_reasoning,
     fit_cache_ttls,
     note_flattened_tools,
     order_cache_ttls,
@@ -127,7 +130,6 @@ from behaviors.types.content import (
     ContentReasoning,
     ContentText,
     ContentToolUse,
-    ReasoningForm,
 )
 from behaviors.types.dialect import Dialect, EncodedRequest
 from behaviors.types.failure import ModelCallFailure
@@ -156,9 +158,10 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -269,12 +272,16 @@ def _assistant_message_param(
                 raise unadapted(
                     "reasoning state other than OpenRouter's, or in the standard variant"
                 )
-            elif block.form != "full":
-                raise unadapted(f"a reasoning {block.form} without state")
+            elif block.redacted:
+                raise unadapted("a reasoning redaction without state")
+            elif block.summary is not None:
+                raise unadapted("a reasoning summary without state")
+            elif block.reasoning is None:
+                pass  # no text and no state: nothing to send
             elif reasoning_echo_field is None:
                 raise unadapted("reasoning text (this endpoint has no field to echo it in)")
             else:
-                reasoning_parts.append(block.text)
+                reasoning_parts.append(block.reasoning)
         elif isinstance(block, ContentToolUse):  # pyright: ignore[reportUnnecessaryIsInstance]
             if isinstance(block, CacheableContentToolUse) and block.cache_control is not None:
                 raise unadapted("a cache breakpoint on a tool call")
@@ -417,36 +424,15 @@ def adapt_chat_completions_request(
     drop_foreign_extras(adaptation, "openai_chat_completions")
     drop_foreign_reasoning(adaptation, accepts)
     clear_tool_error_flags(adaptation)
-    if reasoning_echo_field is None:
-        drop_assistant_blocks(
-            adaptation,
-            lambda block: (
-                isinstance(block, ContentReasoning)
-                and block.reasoning_state is None
-                and block.form == "full"
-            ),
-            "literal_reasoning",
-            "reasoning text block(s) with no field to echo them in",
-        )
-    drop_assistant_blocks(
+    drop_stateless_reasoning(
         adaptation,
-        lambda block: (
-            isinstance(block, ContentReasoning)
-            and block.reasoning_state is None
-            and block.form == "summary"
+        reasoning_loss=(
+            "reasoning text block(s) with no field to echo them in"
+            if reasoning_echo_field is None
+            else None
         ),
-        "unsigned_reasoning",
-        "reasoning summary block(s) with no state",
-    )
-    drop_assistant_blocks(
-        adaptation,
-        lambda block: (
-            isinstance(block, ContentReasoning)
-            and block.reasoning_state is None
-            and block.form == "redacted"
-        ),
-        "redacted_reasoning",
-        "redacted reasoning block(s) with no state",
+        summary_loss="reasoning summary block(s) with no state",
+        redaction_loss="redacted reasoning block(s) with no state",
     )
     note_flattened_tools(adaptation)
     budget_as_effort(adaptation)
@@ -534,11 +520,11 @@ def encode_chat_completions_request(
     if request.response_format is not None:
         body["response_format"] = _response_format_param(request.response_format)
     if streaming:
-        body["stream"] = True
         body["stream_options"] = {"include_usage": True}
     merge_provider_params(body, sampling.extra)
     headers, query = apply_dialect_extras(body, request.extras, "openai_chat_completions")
     apply_declared_defaults(body, extra_body or {})
+    claim_stream_field(body, streaming)
     return EncodedRequest(
         path=_ENDPOINT, body=cast("JSONObject", body), query=query, headers=headers
     )
@@ -564,8 +550,8 @@ class _ToolCallState:
 @dataclass
 class _LiteralRun:
     """Consecutive literal reasoning text (the `reasoning`/`reasoning_content` string, or
-    OpenRouter `reasoning.text` entries with no signature): one `full` `ContentReasoning` with no
-    state."""
+    OpenRouter `reasoning.text` entries with no signature): one `ContentReasoning` with the text
+    as its `reasoning` and no state."""
 
     parts: list[str] = field(default_factory=list[str])
 
@@ -575,11 +561,11 @@ class _DetailGroup:
     """A run of `reasoning_details` entries that one signature or encrypted payload seals: a
     signed thinking text on its own, or summaries followed by their encrypted item. One
     `ContentReasoning`, whose state is the entries (`OpenRouterReasoning`); `positions` index the
-    native array. Its form follows the entry that begins it: `full` for `reasoning.text`, the
-    upstream model's own thinking as OpenRouter relays it, and `summary` otherwise
-    (`reasoning.summary`, or an encrypted item with no summary before it)."""
+    native array. What its text is follows the entry that begins it: the block's `reasoning` for
+    `reasoning.text`, the upstream model's own thinking as OpenRouter relays it, and the block's
+    `summary` otherwise (`reasoning.summary`, or an encrypted item with no summary before it)."""
 
-    form: ReasoningForm
+    text_is_summary: bool
     positions: list[int] = field(default_factory=list[int])
     state: DynamicData | None = None  # set once the group is complete, if sealed
 
@@ -707,9 +693,9 @@ class _CompletionAssembler:
         if not isinstance(last, _LiteralRun):
             last = _LiteralRun()
             self._reasoning.append(last)
-            out.append(StreamReasoningStart(form="full"))
+            out.append(StreamReasoningStart())
         last.parts.append(text)
-        out.append(StreamReasoningDelta(text=text))
+        out.append(StreamReasoningTextDelta(text=text))
         return out
 
     def _group_sealed(self, group: _DetailGroup) -> bool:
@@ -774,13 +760,23 @@ class _CompletionAssembler:
             if self._group is not None and self._group_sealed(self._group):
                 out.extend(self._finish_group())
             if self._group is None:
-                form: ReasoningForm = "full" if entry.get("type") == "reasoning.text" else "summary"
-                self._group = _DetailGroup(form=form)
+                self._group = _DetailGroup(text_is_summary=entry.get("type") != "reasoning.text")
                 self._reasoning.append(self._group)
-                out.append(StreamReasoningStart(form=form))
+                out.append(StreamReasoningStart())
             self._group.positions.append(position)
         if text:
-            out.append(StreamReasoningDelta(text=text))
+            # The entry's group says what its text is. A later fragment of an entry follows the
+            # group the entry joined when it began.
+            group = next(
+                unit
+                for unit in reversed(self._reasoning)
+                if isinstance(unit, _DetailGroup) and position in unit.positions
+            )
+            out.append(
+                StreamReasoningSummaryDelta(text=text)
+                if group.text_is_summary
+                else StreamReasoningTextDelta(text=text)
+            )
         return out
 
     def _tool_call_events(self, raw_call: dict[str, Any]) -> list[StreamEvent]:
@@ -977,13 +973,16 @@ class _CompletionAssembler:
             if isinstance(unit, _LiteralRun):
                 text = "".join(unit.parts)
                 if text:
-                    content.append(ContentReasoning(text=text, form="full"))
+                    content.append(ContentReasoning(reasoning=text, summary=None))
             elif unit.state is not None or self._group_text(unit):
                 # Sealed: the entries are the state. Unsealed (summaries whose encrypted item
                 # never came): the text alone.
+                text = self._group_text(unit) or None
                 content.append(
                     ContentReasoning(
-                        text=self._group_text(unit), form=unit.form, reasoning_state=unit.state
+                        reasoning=None if unit.text_is_summary else text,
+                        summary=text if unit.text_is_summary else None,
+                        reasoning_state=unit.state,
                     )
                 )
         if self._text_parts:

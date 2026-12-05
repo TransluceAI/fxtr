@@ -4,9 +4,14 @@
 reproducible experiments with language models: content-addressed entities, arrays and array
 queries, steps and workflows, a Postgres-backed runner, and an experiment viewer.
 **behaviors** is a library of chat-model rollouts built on fxtr: context and tool policies,
-provider adapters, and conversation records stored as fxtr entities.
+provider adapters, and conversation records stored as fxtr entities. It also runs code in
+containers, on your own Docker daemon, on Modal, or on AWS.
 
 - Documentation: [docs.transluce.ai](https://docs.transluce.ai)
+- Running code in containers:
+  [docs.transluce.ai/behaviors/guides/sandboxes](https://docs.transluce.ai/behaviors/guides/sandboxes)
+  has the setup and a first container; with the agent skills below, a coding agent can follow it
+  for you
 - Packages: [`fxtr`](https://pypi.org/project/fxtr/) and
   [`behaviors`](https://pypi.org/project/behaviors/) on PyPI
 - Agent skills: the `fxtr` plugin for
@@ -45,6 +50,10 @@ nvm install
 nvm use
 pnpm install
 ```
+
+Pre-commit's Node hooks install their own runtime. `.pre-commit-config.yaml` pins an exact stable
+version on the same major as `.nvmrc`; a major-only version still requires nodeenv to parse the
+release list. After changing the pin, run `uv run pre-commit install-hooks` to prepare the runtime.
 
 Use the pnpm version pinned in `package.json` (10.12.2). This installs the TypeScript libraries,
 the viewer, and the skill preparation tools. Example projects install their renderer
@@ -122,6 +131,9 @@ project differs in a few ways:
 - `postgres_env/` runs a local Postgres server at the URL the documentation uses.
 - `fxtr view` runs the viewer's dev server from the checkout; see
   [the frontend guide](frontend/README.md).
+- The read commands (`fxtr jobs steps` and the others) run the checkout's job inspector, so a
+  change to `fxtr/src/fxtr/runner/postgres/debug_web/job_inspector.py` reaches a coding agent at
+  its next command.
 
 ## Agent skills
 
@@ -150,20 +162,28 @@ Repository instructions for coding agents live in `AGENTS.md`, with `CLAUDE.md` 
 
 ## Versions
 
-fxtr and behaviors are versioned and published to PyPI independently. behaviors declares the fxtr
-versions it works with as a range in its dependencies, such as `fxtr>=0.2.1,<0.3`:
+fxtr and behaviors are versioned and published to PyPI independently, by the same rule. For now,
+releases are pre-releases only (`aN`, `bN`, `rcN`). While a package is pre-1.0, a breaking release
+bumps its minor version and starts again at `a0`, so `0.4.0aN` is followed by `0.5.0a0`. Any other
+release takes the next pre-release of the same version, so `0.5.0a0` is followed by `0.5.0a1`.
+
+A release is breaking when code or data that worked with the previous release can stop working
+with it. Examples are a removed or renamed public API, a changed signature, and a change to a
+stored type's fields or type tag. In fxtr, changes to entity IDs or the runner's database schema
+are breaking too.
+
+behaviors declares the fxtr versions it works with as a range in its dependencies, such as
+`fxtr>=0.2.1,<0.3`:
 
 - The lower bound is the oldest fxtr behaviors works with. CI runs behaviors' tests against that
   fxtr from PyPI, alongside the usual tests against the workspace's fxtr. Raise it when behaviors
   starts relying on something newer in fxtr.
-- The upper bound is fxtr's next breaking release. While the packages are pre-1.0, a breaking
-  release bumps the minor version (including changes to entity IDs or the runner's database
-  schema), so `0.2.x` is followed by `<0.3`. A breaking fxtr release needs a behaviors release that
-  allows it before behaviors users can install the two together.
+- The upper bound is fxtr's next breaking release, which is its next minor version before 1.0, so
+  `0.2.x` is followed by `<0.3`. A breaking fxtr release needs a behaviors release that allows it
+  before behaviors users can install the two together.
 
 `scripts/release_version.py check` (a pre-commit hook) requires the range to include the
-workspace's fxtr and its upper bound not to pass fxtr's next breaking release. For now, releases
-are pre-releases only (`aN`, `bN`, `rcN`).
+workspace's fxtr and its upper bound not to pass fxtr's next breaking release.
 
 ## License
 

@@ -41,7 +41,6 @@ class MemoryRemote(Remote):
         path: Path,
         *,
         tags: Sequence[str],
-        visibility: str | None,
     ) -> PushedJob:
         data = path.read_bytes()
         digest = "sha256:" + hashlib.sha256(data).hexdigest()

@@ -59,3 +59,7 @@ Alembic revisions: write a `downgrade()` that undoes the
 revision wherever that is possible, and test the round trip; where it is not possible, the
 `downgrade()` raises and says why. Each revision also leaves the tables usable by the previous
 release; the rules are in `fxtr/src/fxtr/runner/postgres/migrations/__init__.py`.
+
+Mark code that is easy to change in a way that makes fxtr measurably slower with a `PERF:`
+comment. Say what gets slower, with a number, and name the test or the measurement that shows
+it. `CODE_OVERVIEW.md` ("Performance markers") has the rules.

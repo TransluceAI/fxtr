@@ -40,14 +40,6 @@ async def execute(request: pytest.FixtureRequest) -> AsyncIterator[Executor]:
         yield executor
 
 
-@pytest.fixture(params=sorted(set(BACKENDS) - {"remote_postgres"}))
-async def execute_queries(request: pytest.FixtureRequest) -> AsyncIterator[Executor]:
-    """One executor of a backend that runs query nodes: every backend but the experimental remote
-    layer, whose workflows cannot record one."""
-    async with BACKENDS[request.param]() as executor:
-        yield executor
-
-
 def summarize(execution: Execution) -> dict[str, Any]:
     """A compact view of an execution, for writing expectations as plain dicts."""
     return {
@@ -235,10 +227,9 @@ async def reshape(context: WorkflowContext, rows: ArrayHandle[Any]) -> ArrayHand
     return context.stack({"one": x, "two": x}, dim="copy").rename({"id": "k"}).collect()
 
 
-async def test_handle_operations_are_computed_by_the_system(execute_queries: Executor) -> None:
+async def test_handle_operations_are_computed_by_the_system(execute: Executor) -> None:
     """``field``, ``sel`` and ``rename`` on handles are query nodes, and ``combine`` and
     ``stack`` DAG nodes; the system computes both, without running any step."""
-    execute = execute_queries
     rows = Array.from_records(
         [{"id": 1, "x": 10, "y": "p"}, {"id": 2, "x": 20, "y": "q"}],
         ("[id: int]", struct_of(x=int, y=str)),

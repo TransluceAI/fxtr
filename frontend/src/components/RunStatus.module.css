@@ -8,10 +8,9 @@
   color: var(--fg-dim);
   white-space: nowrap;
 }
-/* What opens the hover card: the percentage or the word in its place. */
+/* One hover target for the percentage (or its status word) and running count. */
 .hit {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   padding: 1px 4px;
   margin: -1px -4px;
   border-radius: 4px;

@@ -9,6 +9,7 @@
 // `message` int field), and the view ignores a value of another shape.
 
 import { EntityPanel, declareView, type ParamValue } from "fxtr-view";
+import type { LineKind } from "./messages";
 import { AGENT_RUN, CHAT_ROLLOUT, TRANSCRIPT } from "./types";
 
 /** One message of a conversation: its index among the messages the conversation view draws, in
@@ -17,8 +18,17 @@ import { AGENT_RUN, CHAT_ROLLOUT, TRANSCRIPT } from "./types";
 export type MessageSelector = {
   readonly message: number;
   /** The first and last of the lines picked within the message, counting from 0 the lines a judge
-   *  can cite (`lineStarts` in messages.tsx: each non-empty line of its text, and each tool call). */
+   *  can cite with labels of `line_kind` (`citedLineCount` in messages.tsx says what they are). */
   readonly lines?: readonly [number, number];
+  /** The kind of the picked lines: `R` for the message's reasoning lines, which a judge cites
+   *  with `R` labels (`T0B4R0-2`), and `L` for the other lines. `L` when left out. The name is
+   *  the one behaviors writes (`line_citation_viewer_params`). */
+  readonly line_kind?: LineKind;
+  /** The anchors of a span within the picked lines, as a judge writes them after a line address
+   *  (`T0B4L3 "start"…"end"`): the start anchor is in the first picked line, and the end anchor in
+   *  the last. The view highlights from where the start anchor starts to where the end anchor
+   *  ends. `anchoredRange` in messages.tsx says how an anchor is found. */
+  readonly anchors?: readonly [string, string];
   /** In an agent run, which transcript the message is in: its place among the run's transcripts,
    *  the top-level ones first, then each group's, a group before the groups nested in it. The
    *  first when left out. */
@@ -38,6 +48,20 @@ export function selectedLines(selector: MessageSelector): readonly [number, numb
   const [first, last] = lines as unknown[];
   if (typeof first !== "number" || typeof last !== "number") return null;
   return Number.isInteger(first) && Number.isInteger(last) && 0 <= first && first <= last ? [first, last] : null;
+}
+
+/** The kind of the lines a selector picks (`MessageSelector.line_kind`): `L` unless it names `R`. */
+export function selectedLineKind(selector: MessageSelector): LineKind {
+  return selector.line_kind === "R" ? "R" : "L";
+}
+
+/** The anchors a selector gives within its lines, or null when it gives none or gives them badly.
+ *  An empty anchor is kept: it is the edge of its line (`anchoredRange` in messages.tsx). */
+export function selectedAnchors(selector: MessageSelector): readonly [string, string] | null {
+  const anchors: unknown = selector.anchors;
+  if (!Array.isArray(anchors) || anchors.length !== 2) return null;
+  const [start, end] = anchors as unknown[];
+  return typeof start === "string" && typeof end === "string" ? [start, end] : null;
 }
 
 /** Whether a param's value is a `MessageSelector`. */

@@ -13,9 +13,7 @@ this sense: it propagates. This is the in-process executor's whole job (see
 
 The worker runs each assignment exactly once and knows nothing of determinism verification: the
 host may hand it a second assignment of the same invocation (a verification run; see
-:mod:`fxtr.runner.assembly`) and it treats that like any other. A worker that runs many attempts
-at once over one message stream, rather than one run in the host's own process, is
-:class:`~fxtr.runner.experimental.worker.Worker`.
+:mod:`fxtr.runner.assembly`) and it treats that like any other.
 """
 
 from __future__ import annotations

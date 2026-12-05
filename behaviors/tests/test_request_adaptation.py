@@ -40,7 +40,6 @@ from behaviors.types.content import (
     ContentReasoning,
     ContentText,
     ContentToolUse,
-    ReasoningForm,
 )
 from behaviors.types.dialect import DialectExtras
 from behaviors.types.message import (
@@ -94,8 +93,15 @@ def _thought(block: Content) -> ModelRequest:
     return _request(AssistantMessage(content=(block, ContentText(text="answer"))), _HI)
 
 
-def _stated(text: str, form: ReasoningForm, state: TaggedDataclass) -> ContentReasoning:
-    return ContentReasoning(text=text, form=form, reasoning_state=DynamicData.from_tagged(state))
+def _stated(
+    summary: str | None, state: TaggedDataclass, *, redacted: bool = False
+) -> ContentReasoning:
+    return ContentReasoning(
+        reasoning=None,
+        summary=summary,
+        redacted=redacted,
+        reasoning_state=DynamicData.from_tagged(state),
+    )
 
 
 def _marked(cacheable: Any, value: Any) -> Any:
@@ -105,21 +111,23 @@ def _marked(cacheable: Any, value: Any) -> Any:
 
 
 _PROBES: dict[str, ModelRequest] = {
-    "literal reasoning": _thought(ContentReasoning(text="hm", form="full")),
-    "unsigned summary": _thought(ContentReasoning(text="hm", form="summary")),
-    "redaction without state": _thought(ContentReasoning(text="", form="redacted")),
-    "anthropic redacted thinking": _thought(
-        _stated("", "redacted", AnthropicRedactedThinking(data="blob"))
+    "literal reasoning": _thought(ContentReasoning(reasoning="hm", summary=None)),
+    "unsigned summary": _thought(ContentReasoning(reasoning=None, summary="hm")),
+    "redaction without state": _thought(
+        ContentReasoning(reasoning=None, summary=None, redacted=True)
     ),
-    "anthropic signature": _thought(_stated("hm", "summary", AnthropicSignature(signature="Eq"))),
+    "anthropic redacted thinking": _thought(
+        _stated(None, AnthropicRedactedThinking(data="blob"), redacted=True)
+    ),
+    "anthropic signature": _thought(_stated("hm", AnthropicSignature(signature="Eq"))),
     "responses state": _thought(
-        _stated("hm", "summary", OpenAIResponsesReasoning(id="rs_1", encrypted_content="enc"))
+        _stated("hm", OpenAIResponsesReasoning(id="rs_1", encrypted_content="enc"))
     ),
     "gemini signature": _thought(
-        _stated("hm", "summary", GeminiThoughtSignature(model="gemini-x", signature="s", on="next"))
+        _stated("hm", GeminiThoughtSignature(model="gemini-x", signature="s", on="next"))
     ),
     "another model's openrouter state": _thought(
-        _stated("hm", "summary", OpenRouterReasoning(model="other/model", details=({"type": "x"},)))
+        _stated("hm", OpenRouterReasoning(model="other/model", details=({"type": "x"},)))
     ),
     "stop sequences": _request(stop_sequences=("STOP",)),
     "effort minimal": _request(reasoning=ReasoningParams(effort="minimal")),
@@ -462,7 +470,7 @@ def test_reasoning_state_naming_its_model_goes_only_to_that_model(
     # and only for that model; every other codec, and that codec for another model, leaves it out
     # (`drop_foreign_reasoning`) and records it.
     def history(producer: str) -> ModelRequest:
-        return _thought(_stated("hm", "summary", state_for(producer)))
+        return _thought(_stated("hm", state_for(producer)))
 
     for name, codec in _CODECS.items():
         own = [loss.code for loss in codec.adapt_request(_MODEL, history(_MODEL)).losses]
@@ -475,15 +483,20 @@ def test_reasoning_state_naming_its_model_goes_only_to_that_model(
 
 
 @pytest.mark.parametrize(
-    ("form", "code"),
+    ("block", "codes"),
     [
-        ("full", "literal_reasoning"),
-        ("summary", "unsigned_reasoning"),
-        ("redacted", "redacted_reasoning"),
+        (ContentReasoning(reasoning="hm", summary=None), ["literal_reasoning"]),
+        (ContentReasoning(reasoning=None, summary="hm"), ["unsigned_reasoning"]),
+        (ContentReasoning(reasoning=None, summary=None, redacted=True), ["redacted_reasoning"]),
+        (
+            ContentReasoning(reasoning="hm", summary="its summary"),
+            ["literal_reasoning", "unsigned_reasoning"],
+        ),
     ],
 )
-def test_reasoning_without_state_is_recorded_by_its_form(form: ReasoningForm, code: str) -> None:
-    text = "" if form == "redacted" else "hm"
-    request = _thought(ContentReasoning(text=text, form=form))
-    adapted = _CODECS["anthropic"].adapt_request(_MODEL, request)
-    assert [loss.code for loss in adapted.losses] == [code]
+def test_reasoning_without_state_is_recorded_by_what_it_holds(
+    block: ContentReasoning, codes: list[str]
+) -> None:
+    adapted = _CODECS["anthropic"].adapt_request(_MODEL, _thought(block))
+    assert [loss.code for loss in adapted.losses] == codes
+    assert not any(isinstance(b, ContentReasoning) for b in adapted.request.context[0].content)

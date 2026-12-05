@@ -48,8 +48,8 @@ export interface ViewBundleOptions {
 export function defineViewBundleConfig({ entry }: ViewBundleOptions): UserConfig {
   const globals = Object.fromEntries(SHARED_MODULES.map((name) => [name, identifier(name)]));
   return {
-    // JSX through the shared `react/jsx-runtime`, whatever the package's tsconfig says.
-    esbuild: { jsx: "automatic" },
+    // JSX always goes through the shell's shared production runtime.
+    esbuild: { jsx: "automatic", jsxDev: false },
     // A library build leaves this for the application's bundler, and a bundle has none after it:
     // in the browser `process` does not exist, so a library that reads it stops the bundle loading.
     define: { "process.env.NODE_ENV": JSON.stringify("production") },

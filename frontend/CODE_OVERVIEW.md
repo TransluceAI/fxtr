@@ -18,14 +18,15 @@ frame's side of the handshake: it posts `fxtr-viewer-ready` to its parent and ac
 frame's own origin (its docstring gives the rules, and why a configuration naming another origin
 is refused). The configuration names the job by `jobId`, the token that reads it, the API root,
 and the renderer bundle; `HostedConfig` in `fxtr-view-shell-util/hosted` lists the fields.
-A message's other fields are ignored. Outside a hub, the same build must not be framed at all:
+The message also carries the reader's theme (see Theme below); fields the frame does not know
+are ignored. Outside a hub, the same build must not be framed at all:
 `fxtr view` serves it with
 `Content-Security-Policy: frame-ancestors 'none'` (`debug_web/app.py`), as does the dev server
 (`vite.config.ts`). `main.tsx` awaits the handshake, translates it with `hostedViewerConfig`, and
 installs one read-only `ViewerConfig` before loading renderers or data; if no configuration
 arrives it writes why into the page. `config.ts` supplies local defaults and `viewerConfig()`
 reads the configuration for this page. URLs, request headers, optional source and event
-endpoints, a notice, and a details action are ordinary configuration
+endpoints, a notice, a details action, and the framed job are ordinary configuration
 values; shared loaders and components do not test hosted mode. The entity loader is constructed
 on first use, after setup.
 
@@ -37,10 +38,15 @@ so a renewal needs no reload and the reader keeps their place. Both local and ho
 change while open: `Jobs` refreshes the summary and watched records every 30 seconds, including
 settled records that may have been resumed or synced. Running records also use the faster live poller.
 
-`hosted.ts` owns the viewer token, bundle notices, and the callback that asks the parent to
-open job details and sharing. Bundle notices distinguish a different recorded commit from an
-unknown build commit. `components/ViewerSettings.tsx` displays the notice and action beside the
-theme selector. The parent keeps navigation, authenticated actions, the timing of token
+`hosted.ts` owns the viewer token, bundle notices, and the callbacks that ask the parent to
+open job details and sharing, to open another job (`framedJob`), and to keep the reader's theme
+(`keepTheme`, under Theme below). The token reads every job
+of the project, so the job picker lists them, but a frame shows only its own job, whose token
+and renderers it holds: `Jobs` shows the framed job whatever the URL names, and the picker's
+choice of another job asks the parent to open that job's page, passing the viewer's URL
+fragment for it (`openOnHub` in `App.tsx`). Bundle notices distinguish a different recorded commit from an
+unknown build commit. `components/ViewerSettings.tsx` shows the notice and the action at the
+foot of the rail, above the theme row. The parent keeps navigation, authenticated actions, the timing of token
 renewals, and the link to the job's source outside the sandbox; the viewer fills the page,
 and its hosted configuration has no source endpoint. Null source endpoints make `api/resources.ts` report unavailable files
 without requesting them (`missingSourceLabel` says so, rather than that a name is not indexed); a null events endpoint leaves the events socket disconnected.
@@ -131,19 +137,23 @@ frontend/
     │                            store, as a context), store (Store, a
     │                            value outside React state read by selector, and
     │                            useStableCallback), launches (useFollowLaunches: a page switches
-    │                            to each launched job unless someone picked one in it, and says
-    │                            why in a toast), linkProblem (the toast a link naming nothing
+    │                            to each launched job when its destination allows it,
+    │                            and announces the job in a toast), jobNavigation (the requested job,
+    │                            its opening and current view, and pending agent requests), autoAdvance (the auto-advance
+    │                            setting, kept in localStorage), linkProblem (the toast a link naming nothing
     │                            raises, and a page's link's parts that did not read),
-    │                            urlState (the URL's format, a history entry's snapshot, and
-    │                            what a page shows of a job from either), urlWriter (the one
+    │                            urlState (the URL's format, a history entry's snapshot,
+    │                            what a page shows of a job from either, and the workflow and card
+    │                            the panels imply), urlWriter (the one
     │                            writer of the URL and the history), debounce (useDebouncedInput, typing applied
     │                            once it pauses), dismiss (useDismiss: a press outside or Escape
-    │                            closes), cardTable (a card's table state
+    │                            closes, consuming Escape), cardTable (a card's table state
     │                            for the slice and its page, read by the card,
     │                            the page of its invocations with what each produced, and
     │                            the invocation behind each row of a page),
     │                            scrollAnchor (holding a card still on screen across a slice
-    │                            change), keepScroll (putting a panel's scroll back when what
+    │                            change, and a card jumped to where the jump put it while the
+    │                            trace loads), keepScroll (putting a panel's scroll back when what
     │                            it shows changes, except while the panel's view autoscrolls,
     │                            `DetailPane`'s `viewAutoscrolls`), followBottom (a scroller kept at
     │                            its bottom as streamed content grows), columnWidths (the widths a card table's columns start
@@ -157,7 +167,7 @@ frontend/
     │                            a workflow's progress, and a run's finished share, rate and time
     │                            left), ring (a progress arc's path), tabIcon
     │                            (the tab's icon as the workflow's progress ring),
-    │                            kindIcons (the node kind → icon map, and the entity's and invocation's icons), clock (the shared 1s tick),
+    │                            kindIcons (the node kind → icon map, the entity's and invocation's icons, and the icon of going inside a workflow invocation), clock (the shared 1s tick),
     │                            fresh (ids new since the last render, for fade-ins), values
     │                            (shape-driven summaries and one-line container previews), code
     │                            (editor links), editor (the picked editor, kept in localStorage),
@@ -176,7 +186,7 @@ frontend/
     │                            openEntity (the context a link is followed
     │                            through, from a panel or a root); openLevel (the context
     │                            a view shows a workflow invocation's level in the trace
-    │                            through); networkSimplex (the exact
+    │                            through, and goes to one of its cards); networkSimplex (the exact
     │                            solver behind the flowchart's horizontal positions)
     ├── panes/                   the detail view (see "The detail view: panels and addresses")
     │   ├── address.ts           panel addresses (a view, a location, params, any JSON): the syntax
@@ -184,17 +194,23 @@ frontend/
     │   │                        parts a head draws
     │   ├── resolve.ts           an address against the whole job and the registry (`Catalog`): the
     │   │                        params it uses, the target a panel renders (`Target`), or why there
-    │   │                        is none; the level a step path walks to (`levelAt`)
+    │   │                        is none; the level a step path walks to (`levelAt`); the location
+    │   │                        a relative address names (`relLocation`)
     │   ├── catalog.ts           useJobCatalog: every level of the job from the live store, loaded
     │   │                        and watched as addresses ask for them
     │   ├── columns.ts           the layout (columns of panels) and the panels' sequence, as pure
     │   │                        rewrites: insert, move, close, pin, navigate, history
+    │   ├── columnHistory.ts     the reducer for the layout and recently closed layouts, updated
+    │   │                        together by edits, keyboard closes, and reopening
     │   ├── useColumns.ts        the columns as state: following links, what every panel resolves
-    │   │                        to (`resolveColumns`), link states, highlights, reveals, and
+    │   │                        to (`resolveColumns`), link states, highlights, reveals, the
+    │   │                        first step the panels show, and
     │   │                        the layout it opens with (a history entry's, or a link's, checked)
     │   ├── placement.ts         where a new panel goes (`autoPlacement`)
     │   ├── ColumnsView.tsx      the columns on screen: sliding, resizing, dropping, animation
     │   ├── panelSizing.ts       how tall the panels in a column are
+    │   ├── panelKeys.ts         the panel keys: `[`, `]`, and a double Escape
+    │   ├── panelFindMode.ts     panel find mode: the browser's Cmd+F searches only the active panel
     │   └── drag.ts              the drag payload: a link (`LinkTarget`) or a panel being moved
     ├── views/                   the shell side of the view system (see "The view system")
     │   ├── FrontendViewShellProvider.tsx  the ViewShell this app provides (useEntity,
@@ -221,11 +237,13 @@ frontend/
     │   │                        renderer dropdown (in a panel, its address's view)
     │   ├── DefaultInvocationPanel.tsx  an invocation opened in a panel with no renderer chosen:
     │   │                        its status line and provenance, its inputs as rows that
-    │   │                        expand to their values, a workflow's runs, then its output
+    │   │                        expand to their values, a workflow's runs (each drawn as
+    │   │                        its card is, read from the workflow's level, its name
+    │   │                        going to its card through the level opener), then its output
     │   │                        inline (a step's live preview, else a sketch, while it runs;
     │   │                        its error, and a step's last preview, when it failed; a
     │   │                        step's last preview when it stopped without an output);
-    │   │                        a workflow's has Open in trace, showing its level
+    │   │                        a workflow's has Open workflow trace, showing its level
     │   ├── RendererInfo.tsx     the info icon ending a renderer's row in a view dropdown: a
     │   │                        card naming the registry component (the "renderer") behind it
     │   └── EntityLabel.tsx      an entity's EntityInlineLink view without interaction (breadcrumbs)
@@ -243,12 +261,15 @@ frontend/
 
 ## How the pieces connect
 
-- **The URL** holds what the page shows: the job, the level and how the center shows it, the slice,
+- **The URL** holds what the page shows: the job, the level and how the center shows it (left out
+  when the panels say it, below), the slice,
   a card to scroll to (kept until the level changes), and the panels (their addresses and params,
   and where they are on screen), so a link can be shared or written by an agent.
   `lib/urlState.ts`'s module comment is the format. One object writes the URL and the history
-  (`lib/urlWriter.ts`'s `UrlWriter`, made by `Jobs`): only switching job makes a history entry,
-  and everything else replaces the current one. Switching job is not a transition: until the next
+  (`lib/urlWriter.ts`'s `UrlWriter`, made by `Jobs`): switching job, and showing another level of
+  the job (going into a workflow or up to one), make a history entry, so back and forward step
+  through them; everything else replaces the current one. An entry takes the level of the view's
+  first write to it, so opening a link inside a workflow makes no entry. Switching job is not a transition: until the next
   job's summary and view have loaded, the page says it is loading rather than keep the job before
   on screen. `Jobs` tells it the job shown (so a job whose view
   never loads is still named, and a link naming no job gets the newest's), and `JobView` what it
@@ -261,11 +282,34 @@ frontend/
   and works out what it opens with once (`pageViewFrom`), after looking up the newest job for a
   link naming none, and leaves the view shown alone, writing nothing, until the job asked for is
   the one shown. A view's own state is never in it, only its params.
+- **Where the panels are, in the center.** A view opening goes to where its panels are when what
+  it opens from does not say. Inference waits for the link's initial panels to be checked and
+  invalid browsing panels to close. It uses the step the first remaining panel in sequence shows
+  (`useColumns`'s `firstStep`; a panel showing an entity by its cid, a page, or the experiment
+  has no place in the job and is passed over). A link naming no workflow shows the one that step
+  is in (`urlState.ts`'s `impliedWorkflow`, through the same wait for the levels on the way as a
+  workflow the link names), so a link to a step's panel alone shows the step in its workflow too,
+  and the viewer leaves the workflow out of its URL when it is that one (`isImpliedWorkflow`). A
+  link or an entry naming no card goes to that step's card when the level shown has it
+  (`impliedCard`; the return card, for a panel showing what the level's own workflow returned),
+  as a card a link names is gone to, but without a word when it is not there, and never written:
+  it is worked out each time a view opens. Only opening does this: following links in the page
+  never moves the center.
 - `App` loads the job named in the URL hash directly (newest otherwise), pins the chosen job id
-  for later refreshes, and follows launches (`lib/launches.tsx`): each job a launcher announces on
-  the viewer's events (`api/events.ts`) replaces the one shown, unless someone picked a job in
-  the page (in the job picker, by changing the hash, or by back and forward), and a toast (`components/Toasts.tsx`,
-  over sonner) says why and offers the way back, or the new job. It renders `JobView`, which holds
+  for later refreshes. `lib/jobNavigation.ts` owns the destination and one opening snapshot per
+  navigation, kept through data loading and Suspense retries. `JobView` reports its current
+  `ViewState` against that destination; late reports cannot change a newer destination. The
+  navigation store passes settled views to `UrlWriter` and counts manual choices so they end
+  the preceding launch notification sequence.
+  With auto-advance on (`lib/autoAdvance.ts`, the rail's `AutoAdvanceToggle`),
+  `lib/launches.tsx` follows job events only at an empty root workflow, with no panels, slice,
+  custom view, or pending level change, link, or agent request. The next job keeps the trace or flowchart mode,
+  including when several launches arrive during loading. Its toast offers the captured return
+  destination; when the page stays, it offers the new job until closed or that job is shown.
+  Explicit coding-agent requests carry a URL fragment and open regardless of auto-advance.
+  The navigation store keeps the request until `JobView` applies its center and pinned panels;
+  requests for the current job preserve the mounted view and its existing panels.
+  `JobView` holds
   the stack of opened levels (`LevelRef[]`) and asks `useLevel` for the current one; it also holds which view of the level is on screen (`pageView`: the trace, or an
   `InvocationPanel` renderer chosen in `LevelViews`) and whether the trace is replaced by the
   flowchart/selected-card vertical split. Flowchart mode hides the rail and moves its job, experiment link,
@@ -346,8 +390,13 @@ neither activity nor a failure is ever hidden. Steps are told apart by name, not
   (`--progress-*` tokens). Each time a level update shows more of the run finished, a sheen sweeps
   the finished part once, so a run that is moving shows it even when its percentage does not. On the
   card head, `RunStatus` says the rest in words: the share finished (`43%`, `done` once nothing is
-  left), and only what is wrong: `14 failed` (`261 of 381 failed` once over a quarter fail),
-  `3 stopped`; a run of one says its state (`running · 2m14s`). The percentage opens a hover card
+  left), how many invocations are running (`3 running`, so a run held back by a low concurrency
+  limit shows it), and what is wrong: `14 failed` (`261 of 381 failed` once over a quarter fail),
+  `3 stopped`. Runs of any size show the running count while they have running or queued
+  invocations. Queued work with nothing running reads `0 running`.
+  `lib/progress.ts` owns the shared text in `runStatusParts`, which the
+  card renders with controls and the workflow panel renders as `runStatusWords`.
+  The percentage and running count form one target that opens a hover card
   (`RunProgressCard`): a heartbeat of the last minute's finishes, the legend of the line's colours
   with each state's count beside the rate, time left, last finish and longest running, then a row
   per error type. Flowchart nodes have the line but no words.
@@ -366,11 +415,15 @@ neither activity nor a failure is ever hidden. Steps are told apart by name, not
   (`--spotlight-period`). A progress line's sheen sweeps once per update that brings finishes, and
   the hover card's heartbeat slides left a whole pixel at a time (by fractions of a pixel it
   shimmers). The running hatch slides one tile sideways a second. `prefers-reduced-motion` turns these animations off (a lit card keeps a still glow, the
-  heartbeat moves only when it redraws).
+  heartbeat moves only when it redraws). It leaves spinners turning: a still spinner looks like a
+  stalled job.
 - **Kind icons** (`lib/kindIcons.ts`, `KindLabel`): step `SquareFunction`, workflow `Workflow`,
   source `Import`; monochrome and beside the kind word (plain text, no pill)
   on the card head and level header (at 14px), the default invocation panel, and flowchart nodes,
-  and beside the step's name in argument chips. The return card's `returned` label is plain text
+  beside the step's name in argument chips, and at the end of a step's or a workflow's minimap row
+  (a source's has none). Going inside
+  a workflow invocation (its level in the trace) is `CornerDownRight` (`OPEN_LEVEL_ICON`), on a
+  workflow's row buttons. The return card's `returned` label is plain text
   too. The flowchart toggle uses `Waypoints` so it is not mistaken for a workflow. A view of the
   project's own is marked `Component` (`CUSTOM_VIEW_ICON`), on the card's panel button and over
   the project's part of a view dropdown's menu, which is where its meaning is learned.
@@ -455,7 +508,10 @@ newest-first list searches and pages server-side (`jobSummaries`). Each tab uses
 from its own read, so a retained page from an inactive tab cannot override fresh summaries.
 A previewed job reads its root level's overview and its reuse counts (`jobReuse`); the overview
 read revalidates and updates the live store, even for a settled job that might have resumed while
-unwatched. A viewer configured with no address for the commits, the stars, or the previews (a hub's, `hosted.ts`) leaves those parts out. A job named in the URL is looked up directly,
+unwatched. Both reads stop when the preview moves on (`readOverview` takes the preview's signal),
+unless another caller shares the request: `gql` joins the callers of one request and stops it
+only when all of them abort, and the job's view loads with no signal. A preview's read adds an
+entry to the store only when it ends, so an aborted first read leaves nothing behind. A viewer configured with no address for the commits, the stars, or the previews (a hub's has no stars or previews, `hosted.ts`) leaves those parts out, as it leaves the commit view out when the commits answer 404 (no repository, or a hub reader who may not learn it). A job named in the URL is looked up directly,
 independent of the picker. With no URL selection, the first loaded job is pinned before
 periodic refresh. `Jobs` refreshes its summary and watched records (`pokeLive`) every 30 seconds,
 even when their state is settled: a resume or a hub sync may complete between refreshes. A launch
@@ -516,15 +572,18 @@ following the panel before it, or is **pinned**, and changes only when the user 
   any JSON: a dim's key is a string or a number, a view's param may be structured (a list or
   object is written as compact JSON, its keys sorted, so a value has one spelling). A
   **relative address** (`Rel`) names a target from another: a view, and a location that is the
-  same, a field path below (`.call`), a sibling step (`../step`), or absolute.
+  same, a field path below (`.call`), a sibling step (`../step`), or absolute. A page, or the
+  experiment, has no location whatever it follows (`resolve.ts`'s `relLocation`): its text gives
+  none, which reads as the same location, so only its view says it has none.
 - **Resolution** (`panes/resolve.ts`) works an address out against the whole job and the registry
   (`Catalog`; `panes/catalog.ts` builds it from the live store, loading and watching each level an
   address asks for). A step path is walked from the root level, each workflow step on the way
   entered through the run its mapped keys pick out (`childPathname`, the runner's naming): a key
   left unbound, or a level still loading, is a problem of the params, which the panel shows and
   waits out. It picks the bindings the address uses (the keys walked, its node's dims, its view's
-  declared params; for an entity shown by its cid, every param the panel binds itself, since only
-  its data says which view shows it),
+  declared params; for an entity shown by its cid, or a step's value at a field path that is or may
+  be an entity reference, every param the panel binds itself, since only its data says which view
+  shows it),
   writes in a node's default view when the registry decides it, picks the
   `Target` the panel renders (a node through a view, with the source node of each argument that is
   one node's output; a value at a field path; the root workflow's own invocation; an entity; a
@@ -555,6 +614,16 @@ following the panel before it, or is **pinned**, and changes only when the user 
   closes them even where they would still resolve, and keeps them with the history entry it left
   (`Visit`), so going back there opens them again where they were. Moving a panel on screen never changes the sequence; one dropped in
   place of the panel it follows comes after the panel before that one instead.
+  **The panel keys** (`panes/panelKeys.ts`, whose module comment has the rules) step back and
+  forward through the panels opened: `[` closes the last browsing panel, `]` reopens what the last
+  close took, and Escape twice closes every browsing panel; pinned panels stay. `columnHistory.ts`
+  keeps the closed layouts in one reducer with the layout.
+- **The active panel and panel find mode.** The active panel (`ColumnsState.activePanelId`,
+  whose docstring has the rules) is the panel the reader last pressed a pointer in, or the panel
+  the last followed link opened or used. It draws a ring. A browser find shortcut with an active
+  panel enters **panel find mode** (`panes/panelFindMode.ts`, whose module comment has the rules):
+  the rest of the page becomes `inert` and dims, so the browser's own find searches only that
+  panel. The viewer draws no search UI.
 - **Following a link** (`useColumns`'s module comment has the rules): a plain click reveals the
   browsing panel right after the view, or a pinned one, when it already shows the target; else
   navigates the browsing panel right after the view there, else opens one right after the view
@@ -598,13 +667,22 @@ following the panel before it, or is **pinned**, and changes only when the user 
   node's panel shows its output through) is its address's view, so back and forward return to it.
 - **Layout** (`ColumnsView`, `placement.ts`, `panelSizing.ts`): columns slide over the trace,
   resize, and take drops; each panel renders once into a node of its own that its slot holds, so
-  moving it keeps its state. A slide (wheel deltas added up to one a frame) renders only the
-  columns' window again: the strip of slots and the panels are memoized, so no panel renders and
-  nothing is measured while the columns slide, and `--slide` is set on the slice control alone
-  (`App`), the one thing that reads it.
+  moving it keeps its state. A sideways scroll slides the columns only when no box in a panel
+  under the pointer can scroll further sideways, and a gesture stays with what it started on,
+  even when its dominant axis changes (`ColumnsView`'s module comment). A slide (wheel deltas added
+  up to one a frame) renders only the columns' window again: the strip of slots and the panels are
+  memoized, so no panel renders and nothing is measured while the columns slide, and `--slide` is
+  set on the slice control alone (`App`), the one thing that reads it.
 
-The layout is kept when another level is shown, and so is the slice. Both are in the URL (see "How
-the pieces connect"). Panels opened from a link are placed by `layout` when it gives one, else as
+When the reader moves the trace to another level (a breadcrumb, a workflow's button or row), the
+browsing panels close and the pinned ones stay (`useColumns`'s `leaveLevel`). `JobView` keeps
+the requested level and its source (reader or link) together. It adjusts the panels during the
+render that accepts a different level, before that render can write history; an abandoned render
+discards the cleanup too. Canceling a pending move at the current breadcrumb therefore keeps both
+the open panels and their recently closed history. Back brings the panels back with the level,
+since each level shown is a history entry. A level a link opens at keeps the link's panels, and
+`useColumns` itself keeps every panel as the center moves. The slice is kept. Both are in the URL
+(see "How the pieces connect"). Panels opened from a link are placed by `layout` when it gives one, else as
 following links to them in sequence would place them (`urlState.ts`'s `columnsFromUrl`); each is
 checked once the levels it walks have loaded, and a browsing one naming nothing closes with a
 toast, as a followed link's would (`useColumns`'s `initial`).
@@ -725,7 +803,7 @@ app gives them two surfaces, both reading the registry through `useRenderers`:
   location. A renderer's row is draggable, carrying the workflow's address through it
   (`renderer(/…)`), so the level can be opened in a panel instead, through a renderer or `invocation`
   (`DefaultInvocationPanel`: its status and provenance, its inputs, a workflow's runs with their
-  progress, and its output, the inputs and output as their entities).
+  progress as their cards show it, and its output, the inputs and output as their entities).
 - **Pages** (`fxtr-view`'s `declarePage` and `page`, the `PagePanel` slot): views of no location,
   opened in the detail view at `name()` by the links to them (the rail does not list them), handed
   the job's root invocation and their params. They fetch what they show themselves.
@@ -763,18 +841,21 @@ read from the backend is kept until the replay stops, so it is meant for finishe
 
 ## Theme
 
-Light or dark follows the system's preference unless the **theme toggle** in the bottom-left
-Settings menu (`ThemeToggle`, `lib/theme.ts`) picks one. A pick is `data-theme` on `<html>`, kept in
+Light or dark follows the system's preference unless the **theme toggle** at the foot of the
+rail (`ThemeToggle`, `lib/theme.ts`) picks one. A pick is `data-theme` on `<html>`, kept in
 `localStorage` (`fxtr-theme`) and applied by `public/assets/theme.js`, which `index.html` loads
-before the first paint. Every colour token in `styles/tokens.css` is written `light-dark(<light>, <dark>)`, and
+before the first paint. A viewer framed by a hub has no storage, so its configuration's
+`keepTheme` posts the pick to the hub's page, which keeps it and sends it with the frame's
+configuration; `main.tsx` applies it before the first render. Every colour token in `styles/tokens.css` is written `light-dark(<light>, <dark>)`, and
 `:root`'s `color-scheme` (`light dark`, or the picked one) chooses between them; the same property
 themes native controls and scrollbars. Beside the viewer's own tokens are the chart colours,
 a default palette for the data in renderers' charts (`--chart-*`: categorical series, a
 sequential and a diverging scale); the comment above them says how they were checked. A change re-renders nothing: every rule, a project bundle's
 stylesheet included, reads the tokens where it applies. An element that sets its own
 `color-scheme` gets that theme's values inside it (a report can pin itself light this
-way). The Settings menu's trigger is a fixed button at the bottom-left corner that `App` renders
-beside `<main>`, so it is there in every mode, flowchart included.
+way). `App` puts `ViewerSettings`, which holds the toggle, at the foot of each rail it draws: the
+job's rail, the flowchart's controls, and the rail that holds only the job picker when no job is
+shown, so the toggle is there in every mode, flowchart included.
 
 ## Not built
 
@@ -789,41 +870,62 @@ spreads each poll's finishes across its interval, and knows nothing from before 
 
 ## Query regression checks
 
-`test/live.test.ts` verifies summary-only loading and polling with a synthetic 100,000-spawn run.
+`test/live.test.ts` verifies summary-only loading and polling with a synthetic 100,000-spawn run,
+and aborting a preview's overview read (alone, shared with another preview, and shared with the
+job's view).
 `test/browse.test.tsx` checks page replacement, dimension picks/search/page preservation,
 compatibility, the key column headers' click toggle, the slice panel's sources, cancellation, refresh coalescing, retry preservation, and batched metadata reads.
 `test/refresh.test.tsx` exercises a slow custom renderer during live updates;
 `test/values.test.ts` and the Python output tests share CBOR fixtures in
 `test/fixtures/table-values.json` to check display and filter text across runtimes;
+`test/viewerLinks.test.ts` and fxtr's Python port of address writing (`debug_web/viewer_links.py`)
+share `test/fixtures/viewer-links.json`, so the MCP tools' links spell what the viewer spells;
 `test/invocation-pane.test.tsx` checks how a node's panel shows one failed, running, stopped, or finished invocation;
 `test/invocationPanel.test.tsx` checks the `invocation` panel (status line, inline output, a
 sketch or a step's live preview while running, the error and last preview when failed, the last
-preview when stopped, the note on a result the job has not taken, folded inputs, and Show all); `test/step-preview.test.tsx` checks a preview in the node panel's view of
+preview when stopped, the note on a result the job has not taken, folded inputs, and Show all); `test/invocationRuns.test.tsx` checks a workflow invocation's runs; `test/step-preview.test.tsx` checks a preview in the node panel's view of
 one unfinished invocation;
 `test/jobs.test.tsx` checks stable initial job selection while new jobs arrive;
-`test/jobPicker.test.tsx` checks the picker (jobs under their commits, a
-click previewing and a double click opening, starring, the branch filter, and the newest-first
+`test/jobPicker.test.tsx` checks the picker (jobs under their commits, a click opening a job, the
+preview waiting for the pointer to rest and moving at once to a job read before, starring, the
+branch filter, and the newest-first
 list alone where the backend has no commit view); `test/commitGraph.test.ts` the commit graph's
 lanes and narrowing, and relative times;
 `test/events.test.ts` checks the events socket (its address, its listeners, reopening it with
 backoff, and closing it for good); `test/launches.test.tsx` checks following launches (switching
-with a toast and going back, a picked job kept across a reload, quick launches updating one
-toast, and refreshing a resumed job already selected without navigating or raising a toast);
+with a toast and going back, persistent offers with auto-advance off, quick launches sharing one
+return destination, manual navigation starting a new sequence, explicit agent requests, and
+refreshing a resumed job without navigating or raising a toast); `test/viewerSettings.test.tsx`
+checks the auto-advance and theme rows;
 `test/liveViews.test.tsx` checks swapping in a rebuilt bundle (the page's own state kept), a build
 that does not load, a failed build, and loading only the latest of the builds announced during a
 load. `test/registry.test.ts` checks asset completion and failure ordering, inactive styles until
 commit, expired-build recovery, and stalled-load cleanup;
 `test/cardTable.test.tsx` checks a card's table (paging, which columns filter, picking and
-platform-modifier row clicks, the last page's padding, its failed invocations and their errors), which
-card a slice change holds still, and the column sizing. `test/address.test.ts` checks the address
+platform-modifier row clicks, the last page's padding, its failed invocations and their errors, the
+mode a workflow's card starts in), which
+card a slice change holds still, and the column sizing. `test/returnCard.test.tsx` checks returned
+row and cell links, dragging, and a real node named `return`, at root and nested workflow levels.
+`test/scrollAnchor.test.tsx` checks holding a
+card (where it is, or at a jump's margin as the trace grows) and letting go of it. `test/address.test.ts` checks the address
 syntax, relative locations, and the parts a head draws; `test/columns.test.tsx` the panels'
-sequence (following, pinning, history, closing, moves and drops, default views, views declared
-within others, the entity chip chain, an entity panel's params) and resolution across the job (a step inside a mapped
+sequence (following, pinning, history, closing, the recently-closed stack including batched closes
+and pending edits, moves and drops,
+default views, views declared within others, the entity chip chain, an entity panel's params) and resolution across the job (a step inside a mapped
 workflow, an unbound key, a level loading, panels kept when the center moves to another level).
 `test/urlState.test.ts` checks the URL's format (round-trips, hand-written and encoded links, the
-parts that do not read) and where panels from a link open; `test/urlSync.test.tsx` opens links in
-the app (a level inside a mapped workflow, a link naming no job, a panel naming nothing), restores
-a history entry on back, links to cards, and checks that a job's view only replaces its entry,
-throttled.
+parts that do not read), where panels from a link open, and the workflow and card a step shown
+implies; `test/urlSync.test.tsx` opens links in
+the app (launches during loading, pending links and agent requests, a level inside a mapped
+workflow, a link naming no job, a panel naming nothing, panels of the experiment and of a page), restores
+a history entry on back, back and forward between levels, canceled and completed level moves
+while data or a child component suspends, links to cards, links leaving out the
+workflow or the card (shown where their panels are, including after invalid leading panels close,
+and what the viewer then writes), and checks that a job's view replaces its entry, throttled,
+except to show another level.
+`test/panelKeys.test.tsx` checks the panel keys, interrupted Escape sequences, and keys consumed
+by controls and popup dismissal. `test/panelFindMode.test.tsx` checks which elements panel find
+mode makes inert and restores, that Ctrl+F enters it and a pointer down outside the panel leaves
+it, and that a pointer down outside the panels clears the active panel.
 `test/flowchart.test.tsx` checks platform-specific wheel shortcuts, trackpad pinch zoom, and the zoom keys.
 Model, progress, and graph-layout tests cover the remaining pure transformations.

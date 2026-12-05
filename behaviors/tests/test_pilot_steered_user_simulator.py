@@ -121,7 +121,7 @@ class ScriptedPilot:
         thinking, text = item if isinstance(item, tuple) else (None, item)
         content: list[Content] = []
         if thinking is not None:
-            content.append(ContentReasoning(text=thinking, form="summary"))
+            content.append(ContentReasoning(reasoning=None, summary=thinking))
         content.append(ContentText(text=text))
         return ModelResponse(
             id="msg",

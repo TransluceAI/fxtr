@@ -124,8 +124,17 @@ def test_only_the_viewers_own_pages_or_no_page_are_heard() -> None:
 
 def test_a_launch_names_its_job() -> None:
     job = uuid.uuid4()
-    assert launch_request(json.dumps({"jobId": str(job)}).encode()) == job
-    for bad in [b"not json", b"[]", b'{"job": "x"}', b'{"jobId": 1}', b'{"jobId": "not-a-uuid"}']:
+    assert launch_request(json.dumps({"jobId": str(job)}).encode()) == (job, None)
+    shown = json.dumps({"jobId": str(job), "fragment": f"job={job}&p=(/judge)"}).encode()
+    assert launch_request(shown) == (job, f"job={job}&p=(/judge)")
+    for bad in [
+        b"not json",
+        b"[]",
+        b'{"job": "x"}',
+        b'{"jobId": 1}',
+        b'{"jobId": "not-a-uuid"}',
+        f'{{"jobId": "{job}", "fragment": 3}}'.encode(),
+    ]:
         with pytest.raises(ValueError):
             launch_request(bad)
 

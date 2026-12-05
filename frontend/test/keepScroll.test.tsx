@@ -37,10 +37,12 @@ it('puts nothing back while disabled, so a view\'s own scroll stands', () => {
   expect(area.scrollTop).toBe(3000)
 })
 
-it('says a view autoscrolls for an entity opened at params, and for nothing else', () => {
+it('says a view autoscrolls for an entity opened at params, by its cid or at a step\'s output, and for nothing else', () => {
   const entity = { kind: 'entity', cid: 'bafy', path: [], view: null }
   const resolution = (target: unknown, viewParams: Record<string, unknown>) => ({ target, viewParams }) as unknown as Resolution
   expect(viewAutoscrolls(resolution(entity, { selector: { message: 9 } }))).toBe(true)
   expect(viewAutoscrolls(resolution(entity, {}))).toBe(false)
+  expect(viewAutoscrolls(resolution({ kind: 'value' }, { selector: { message: 9 } }))).toBe(true)
+  expect(viewAutoscrolls(resolution({ kind: 'value' }, {}))).toBe(false)
   expect(viewAutoscrolls(resolution({ kind: 'node' }, { proposition: 'x' }))).toBe(false)
 })

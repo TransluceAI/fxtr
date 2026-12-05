@@ -12,7 +12,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "fxtr-view": "workspace:*"
+    "fxtr-view": "workspace:*",
+    "fxtr-view-kit": "workspace:*",
+    "shiki": "4.6.0",
+    "temml": "0.14.0"
   },
   "peerDependencies": {
     "jotai": "^2.10.0",

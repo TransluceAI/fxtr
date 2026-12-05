@@ -68,7 +68,9 @@ id), while load methods return the canonical narrow shapes.
 knows the wire format. `encode` / `decode` serialize data values to and
 from strict DAG-CBOR / DRISL (via the `cbrrr` library, converting references
 to/from `cbrrr.CID` at the boundary), and `compute_cid` hashes encoded bytes
-into a CID; `encode` accepts the full storable union. Traversal is
+into a CID; `encode` accepts the full storable union. `to_dag_json` writes a
+decoded value as DAG-JSON (a reference becomes `{"/": cid}`), the form the
+viewer backend gives coding agents. Traversal is
 **canonical**: maps are walked in DAG-CBOR key order (length-first, then
 bytewise — `canonical_map_items`), so `iter_entity_ids` yields a value's
 direct references in wire order, dependent only on the logical value.
@@ -162,7 +164,8 @@ reference to be known, and returns the value's cid and an `EncodedEntity`
 
 ## Tests
 
-- `tests/test_codec.py`: the DRISL codec: determinism, round trips, CID format, spec vectors.
+- `tests/test_codec.py`: the DRISL codec: determinism, round trips, CID format, spec vectors,
+  and the DAG-JSON form.
 - `tests/test_core_car.py`: CAR files: the round trip, gzipped or plain, the refusals, and each
   limit, including that a file which decompresses past its limit is refused before it is held.
 - `tests/test_storage.py`: the storage contract: store/load, the known set, `$type` enforcement,

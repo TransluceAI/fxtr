@@ -31,7 +31,9 @@ async def generate_with_retries(
     retried with backoff; once attempts are exhausted the last failure is
     returned as data, like any other failure. With a `callback` and a
     ``StreamingModelAPI``, each attempt streams its events and a
-    ``StreamRestart`` is emitted before every retry.
+    ``StreamRestart`` is emitted before every retry. It comes before the wait
+    for the retry, so a consumer showing the reply drops the failed one while
+    it waits.
     """
     attempt = 1
     while True:
@@ -47,7 +49,8 @@ async def generate_with_retries(
             return response
         if attempt >= retry.max_attempts:
             return response
-        await anyio.sleep(retry.backoff_seconds(attempt))
+        # Before the wait, so a consumer drops the failed reply while it waits.
         if callback is not None:
             await callback(StreamRestart())
+        await anyio.sleep(retry.backoff_seconds(attempt))
         attempt += 1

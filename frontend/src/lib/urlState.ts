@@ -12,16 +12,22 @@
  * - `job`: the job's id. Without one, the rest applies to the newest job.
  * - `w`: the workflow invocation shown, as an address (`panes/address.ts`): `trace`, `flowchart`, or a
  *   renderer of the level's workflow, at the level's step path from the root, with the keys of the
- *   mapped workflows on the way as params. Without one, the trace of the root.
+ *   mapped workflows on the way as params. Without one, the trace of the workflow the panels are
+ *   in (`impliedWorkflow`: the one the first panel showing a step shows a step of), so a link to a
+ *   step's panel alone shows the step in its workflow too; the trace of the root when no panel
+ *   shows a step. The viewer leaves `w` out when that is what it shows.
  * - `slice`: the slice's picks, as a param list.
- * - `card`: a step of the level `w` shows, by its name (`return` for what the level returned): the
+ * - `card`: a step of the level shown, by its name (`return` for what the level returned): the
  *   trace scrolls to its card, and the flowchart selects it. Kept until the level changes, not
- *   updated as cards are selected: links to a card are written, not made by clicking.
+ *   updated as cards are selected: links to a card are written, not made by clicking. Without
+ *   one, a view opening goes to the card of the step its panels are at, when the level shown has
+ *   it (`impliedCard`), which is worked out each time it opens and never written here.
  * - `p`, `pin`: the panels in sequence (each follows the one before it), `p` a browsing panel and
  *   `pin` a pinned one, each what the panel stores (`columns.ts`'s `Stored`) as a relative address
  *   (`formatRel`): the first browsing panel and every pinned one are absolute, and a browsing panel
  *   after another may be relative to it (`.output.transcript`, `../step`). A location alone is short for its default view: `p=/judge`
- *   is `p=(/judge)`; so is `w=/outer`.
+ *   is `p=(/judge)`; so is `w=/outer`. A page, or the experiment, has no location, wherever it
+ *   comes in the sequence: `p=experiment_readme()`.
  * - `layout`: optional. The columns, left to right, separated by `|`: the sequence indexes of each
  *   one's panels, top to bottom, then `@` and its width in px when it is not the default. Without
  *   it, the panels are placed as links opening them in sequence would place them (for links an
@@ -41,12 +47,13 @@
  */
 
 import {
-  AddressError, formatAddress, formatRel, parseAddress, parseRel, type Address, type Params,
+  AddressError, VIEWS, formatAddress, formatRel, parseAddress, parseRel, sameValue, type Address, type Params,
 } from '../panes/address'
 import {
   DEFAULT_COLUMN_WIDTH, insertPanel, newColumnId, newPanelId, sequence, type Columns, type PanelInstance, type Stored,
 } from '../panes/columns'
 import { autoPlacement, estimateHeight } from '../panes/placement'
+import type { ShownStep } from '../panes/useColumns'
 import type { LevelRef } from '../types'
 
 export interface UrlPanel {
@@ -82,6 +89,60 @@ export interface UrlState {
 }
 
 export const EMPTY_URL_STATE: UrlState = { job: null, workflow: null, slice: {}, card: null, panels: [], layout: null }
+
+/** The name a link gives the return card (`card=return`): no step can be called `return`, a
+ *  keyword in Python. */
+export const RETURN_CARD = 'return'
+
+// ── what the panels say of the center ──
+
+/** The steps from the root down to the workflow `workflow` shows. */
+function levelSteps(workflow: UrlWorkflow): readonly string[] {
+  return workflow.address.location?.root === 'step' ? workflow.address.location.steps : []
+}
+
+function sameSteps(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((step, index) => step === b[index])
+}
+
+/** Whether `env` binds every key `workflow` was entered at, to the same value. */
+function entersAt(workflow: UrlWorkflow, env: Params): boolean {
+  return Object.entries(workflow.keys).every(([dim, key]) => sameValue(env[dim], key))
+}
+
+/**
+ * The workflow a link naming none (`w`) shows: in the trace, the one `step` (the first step the
+ * link's panels show, `useColumns`'s `firstStep`) is a step of. Its keys are every binding of that
+ * step's panel, of which the walk to the level reads those of the mapped workflows on the way. The
+ * root's, when no panel shows a step, or that panel shows the root workflow itself.
+ */
+export function impliedWorkflow(step: ShownStep | null): UrlWorkflow {
+  return {
+    address: { view: VIEWS.trace, location: { root: 'step', steps: step?.location.steps.slice(0, -1) ?? [], path: [] } },
+    keys: step?.env ?? {},
+  }
+}
+
+/** Whether a link naming no workflow would show `workflow`, as `impliedWorkflow(step)`: the same
+ *  level, entered at the same keys, in the trace. The viewer then leaves `w` out of its URL. */
+export function isImpliedWorkflow(workflow: UrlWorkflow, step: ShownStep | null): boolean {
+  const implied = impliedWorkflow(step)
+  return workflow.address.view === VIEWS.trace && sameSteps(levelSteps(workflow), levelSteps(implied)) && entersAt(workflow, implied.keys)
+}
+
+/**
+ * The card of the level `workflow` shows that a view opening goes to when what it opens from names
+ * none (`card`): that of `step` (`useColumns`'s `firstStep`) when it is a step of that level, in
+ * the invocation shown; `RETURN_CARD` when the level is `step`'s own, and its panel shows what it
+ * returned. Null when the panels are elsewhere, or show no step.
+ */
+export function impliedCard(step: ShownStep | null, workflow: UrlWorkflow): string | null {
+  if (step === null || !entersAt(workflow, step.env)) return null
+  const level = levelSteps(workflow)
+  const { steps, path } = step.location
+  if (steps.length === level.length + 1 && sameSteps(steps.slice(0, -1), level)) return steps.at(-1)!
+  return sameSteps(steps, level) && path[0] === 'output' ? RETURN_CARD : null
+}
 
 // ── encoding ──
 
@@ -326,11 +387,13 @@ export function readSnapshot(state: unknown, job: string): Snapshot | null {
 /** What to show of a job as its view opens. `check`: the panels came from a
  *  link, and are checked against what they name. `pending`: the workflow to show, at a level below
  *  the root, whose pathname is found once the levels on the way load (`view` shows the root till
- *  then). */
+ *  then). `implied`: the link names no workflow, so the one its panels are in is shown
+ *  (`impliedWorkflow`), which the view works out from them as it opens. */
 export interface PageView {
   view: ViewState
   check: boolean
   pending: UrlWorkflow | null
+  implied: boolean
   problems: readonly string[]
 }
 
@@ -341,13 +404,25 @@ export function centerView(view: string | null): { pageView: string | null; flow
   return { pageView: view, flowchartMode: false }
 }
 
+/** A job's view as a switch to it opens it: its root workflow, nothing open or sliced, in the
+ *  trace, or in the flowchart with `flowchartMode`. */
+export function freshPageView(flowchartMode: boolean): PageView {
+  return {
+    view: { columns: [], slice: {}, trail: [], depth: 0, pageView: null, flowchartMode, card: null },
+    check: false,
+    pending: null,
+    implied: false,
+    problems: [],
+  }
+}
+
 /** What to show of job `job`: the history entry's snapshot (`entryState`) when it has one for it,
  *  else what the URL's `hash` says; null when the URL names another job (a job switched to starts
  *  afresh). Panels without a layout are placed in columns `columnHeight` tall. Each call makes new
- *  panels for a link's: `App`'s `Jobs` calls it once per entry come to. */
+ *  panels for a link's: `JobNavigation` calls it once per entry come to. */
 export function pageViewFrom(job: string, hash: string, entryState: unknown, columnHeight: number): PageView | null {
   const snapshot = readSnapshot(entryState, job)
-  if (snapshot) return { view: snapshot.view, check: false, pending: null, problems: [] }
+  if (snapshot) return { view: snapshot.view, check: false, pending: null, implied: false, problems: [] }
   const { state, problems } = parseUrlState(hash)
   if (state.job !== null && state.job !== job) return null
   const atRoot = state.workflow === null || (state.workflow.address.location?.root === 'step' && state.workflow.address.location.steps.length === 0)
@@ -362,6 +437,7 @@ export function pageViewFrom(job: string, hash: string, entryState: unknown, col
     },
     check: true,
     pending: atRoot ? null : state.workflow,
+    implied: state.workflow === null,
     problems,
   }
 }

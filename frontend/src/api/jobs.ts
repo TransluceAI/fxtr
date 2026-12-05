@@ -1,8 +1,9 @@
 /**
  * What the job picker reads beside job summaries (`graphql.ts`): the commits the jobs ran at and
- * the starred jobs. Both are plain routes of the local viewer's backend. A backend without one
- * (the commit view needs the project's git repository) answers 404, and a viewer configured
- * without one (a hub's) has no address for it. These read both as `null`: the picker then leaves
+ * the starred jobs. Both are plain routes of the local viewer's backend, and a hub answers the
+ * commits too. A backend without one (the commit view needs the project's git repository)
+ * answers 404, and a viewer configured without one (a hub's, for the stars) has no address for
+ * it. These read both as `null`: the picker then leaves
  * that part out. Other failures throw so the caller can report them.
  */
 

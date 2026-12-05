@@ -109,10 +109,17 @@ def recorded_viewer(project: Project) -> str | None:
     return url if isinstance(url, str) else None
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Decline redirects for viewer discovery and launch requests."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def _ask(request: urllib.request.Request | str, timeout: float) -> Any:
     """The JSON a local viewer answers ``request`` with, ``None`` when it answers none."""
     # The viewer is local: no proxy the environment names is between here and it.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
     try:
         with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read())
@@ -147,14 +154,26 @@ def job_url(viewer: str, job_id: str) -> str:
     return f"{viewer}#job={job_id}"
 
 
-def announce_job(viewer: str, job_id: str) -> int | None:
-    """Tell the viewer at ``viewer`` that job ``job_id`` was launched (or resumed), so the pages of
-    it open in a browser can show it. Returns how many pages heard it, ``None`` when the viewer
-    answered no such count (one that does not announce launches, or none). Makes a local HTTP
-    request: call it off the event loop."""
+def announce_job(viewer: str, job_id: str, fragment: str | None = None) -> int | None:
+    """Tell open viewer pages about a launch or ask them to show a viewer link.
+
+    Call this function off the event loop. The function makes a local HTTP request.
+
+    Args:
+        viewer: The viewer's URL.
+        job_id: The job's id.
+        fragment: An optional viewer URL fragment without the leading ``#``. The fragment can
+            select a workflow in the center and panels to open beside the current panels.
+
+    Returns:
+        The number of subscribed pages, or None if the viewer returned no count.
+    """
+    body: dict[str, str] = {"jobId": job_id}
+    if fragment is not None:
+        body["fragment"] = fragment
     request = urllib.request.Request(
         viewer + LAUNCHES_PATH,
-        data=json.dumps({"jobId": job_id}).encode(),
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -168,17 +187,31 @@ def browser_disabled() -> bool:
     return os.environ.get(NO_BROWSER_ENV, "") not in ("", "0")
 
 
-def open_job(viewer: str, job_id: str) -> str | None:
+def open_job(viewer: str, job_id: str, fragment: str | None = None) -> str | None:
     """Open job ``job_id`` in a new browser tab of the viewer at ``viewer``, unless
-    :data:`NO_BROWSER_ENV` says not to. Returns why it could not, ``None`` when it did or was not
-    to. Blocks while the browser starts: call it off the event loop."""
+    :data:`NO_BROWSER_ENV` says not to.
+
+    Call this function off the event loop. It blocks while the browser starts.
+
+    Args:
+        viewer: The viewer's URL.
+        job_id: The job's id.
+        fragment: An optional viewer URL fragment without the leading ``#``, as
+            :func:`announce_job` takes it. The fragment names the job itself. If it is None, the
+            tab opens the job (:func:`job_url`).
+
+    Returns:
+        Why the tab could not open, or None when it opened or was not to.
+    """
     if browser_disabled():
         return None
+    url = job_url(viewer, job_id) if fragment is None else f"{viewer}#{fragment}"
     try:
-        webbrowser.open(job_url(viewer, job_id))
+        opened = webbrowser.open(url)
     except Exception as exc:  # noqa: BLE001 - a job outlives a missing browser
         return str(exc)
-    return None
+    # ``webbrowser.open`` answers False when it found no browser to run.
+    return "no browser could be started" if opened is False else None
 
 
 __all__ = [

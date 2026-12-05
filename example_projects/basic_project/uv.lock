@@ -1,6 +1,12 @@
 version = 1
 revision = 5
 requires-python = ">=3.12.4"
+resolution-markers = [
+    "python_full_version >= '3.14' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform == 'win32'",
+    "python_full_version < '3.14' and sys_platform != 'win32'",
+]
 
 [[package]]
 name = "alembic"
@@ -179,7 +185,7 @@ wheels = [
 
 [[package]]
 name = "fxtr"
-version = "0.2.0a1"
+version = "0.5.0a0"
 source = { editable = "../../fxtr" }
 dependencies = [
     { name = "anyio" },
@@ -220,7 +226,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.5.0,<2.0" },
     { name = "frozendict", specifier = ">=2.4.6" },
     { name = "fxtr", extras = ["runner"], marker = "extra == 'debug-web'" },
-    { name = "graphql-core", marker = "extra == 'debug-web'", specifier = ">=3.2,<3.3" },
+    { name = "graphql-core", marker = "extra == 'debug-web'", specifier = ">=3.2,<3.2.14" },
     { name = "oras", marker = "extra == 'oci'", specifier = ">=0.2.43" },
     { name = "pyarrow", specifier = ">=20.0.0" },
     { name = "python-dotenv", specifier = ">=1.0" },

@@ -42,6 +42,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         max_tokens_param: Which parameter carries the output-token limit.
         reasoning_echo_field: The field literal reasoning is echoed in; OpenRouter's is
             ``reasoning``.
+        stream_in_generate: Whether ``generate`` receives the response as a stream (see
+            ``OpenAICompatibleAPI``).
     """
 
     def __init__(
@@ -54,6 +56,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         forward_cache_control: bool = False,
         max_tokens_param: MaxTokensParam = "max_tokens",
         reasoning_echo_field: ReasoningEchoField | None = "reasoning",
+        stream_in_generate: bool = True,
     ) -> None:
         codec = OpenAIChatCompletionsCodec(
             forward_cache_control=forward_cache_control,
@@ -65,11 +68,19 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         if client is not None:
             if api_key is not None:
                 raise ValueError("pass either a client or an api_key, not both")
-            super().__init__(model, client=client, codec=codec)
+            super().__init__(
+                model, client=client, codec=codec, stream_in_generate=stream_in_generate
+            )
             return
         key = api_key or os.environ.get(OPENROUTER_API_KEY_ENV)
         if not key:
             raise ValueError(
                 f"OpenRouterAPI needs a key: pass api_key or set {OPENROUTER_API_KEY_ENV}"
             )
-        super().__init__(model, api_key=key, base_url=OPENROUTER_BASE_URL, codec=codec)
+        super().__init__(
+            model,
+            api_key=key,
+            base_url=OPENROUTER_BASE_URL,
+            codec=codec,
+            stream_in_generate=stream_in_generate,
+        )

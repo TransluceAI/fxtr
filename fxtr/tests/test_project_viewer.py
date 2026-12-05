@@ -286,6 +286,17 @@ async def test_a_browser_that_fails_to_open_is_reported(
     assert "could not open a browser: no browser here" in capsys.readouterr().out
 
 
+def test_a_tab_opens_at_a_fragment_and_says_when_no_browser_starts(
+    opened: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fragment = "job=j1&p=(/judge,model=a)"
+    assert viewer_module.open_job(VIEWER, "j1", fragment) is None
+    assert viewer_module.open_job(VIEWER, "j1") is None
+    assert opened == [f"{VIEWER}#{fragment}", f"{VIEWER}#job=j1"]
+    monkeypatch.setattr(viewer_module.webbrowser, "open", lambda url: False)
+    assert viewer_module.open_job(VIEWER, "j1") == "no browser could be started"
+
+
 def test_a_launch_is_announced_as_json_and_answered_with_a_count() -> None:
     requests: list[tuple[str, str, bytes]] = []
 
@@ -313,3 +324,39 @@ def test_a_launch_is_announced_as_json_and_answered_with_a_count() -> None:
         server.shutdown()
         server.server_close()
     assert announce_job("http://127.0.0.1:9/", "j1") is None  # nothing listens there
+
+
+def test_viewer_requests_do_not_follow_redirects() -> None:
+    requests: list[str] = []
+
+    class RedirectingViewer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.answer()
+
+        def do_POST(self) -> None:
+            self.answer()
+
+        def answer(self) -> None:
+            requests.append(self.path)
+            if self.path == "/redirected":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"listeners": 1}')
+            else:
+                self.send_response(303)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectingViewer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        assert viewer_module.viewer_info(url) is None
+        assert announce_job(url, "j1") is None
+        assert requests == ["/api/info", "/api/launches"]
+    finally:
+        server.shutdown()
+        server.server_close()

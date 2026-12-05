@@ -32,6 +32,7 @@ pytest.importorskip("sqlalchemy")
 
 from fxtr.runner.postgres.client import LocalProjectClient  # noqa: E402
 from fxtr.runner.postgres.database import Database  # noqa: E402
+from fxtr.runner.postgres.runner import RunLimits  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 
@@ -70,11 +71,20 @@ class Opener:
         self.environment = FakeEnvironment() if environment is None else environment
         self.project = project
         self.opened: list[tuple[Path | None, bool]] = []
+        self.workers: list[int] = []
+        self.max_concurrency: list[int | None] = []
 
     def __call__(
-        self, project: Path | None, *, verify_environment: bool
+        self,
+        project: Path | None,
+        *,
+        verify_environment: bool,
+        workers: int = 1,
+        max_concurrency: int | None = None,
     ) -> AbstractAsyncContextManager[ProjectClient]:
         self.opened.append((project, verify_environment))
+        self.workers.append(workers)
+        self.max_concurrency.append(max_concurrency)
         return a_client(
             self.database,
             *FUNCTIONS,
@@ -209,6 +219,55 @@ async def test_run_passes_the_launch_flags_and_the_project(
     assert opener.opened == [(tmp_path, False)]
     assert opener.environment.pins == [True]
     assert opener.environment.checks == 0
+
+
+async def test_run_passes_the_number_of_workers(
+    database: Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    opener = Opener(database)
+    status, _, _ = await fxtr(opener, capsys, "run", doubled.name, "--input", "x=1")
+    assert status == cli.EXIT_OK
+    status, _, _ = await fxtr(
+        opener, capsys, "run", doubled.name, "--input", "x=1", "--workers", "3"
+    )
+    assert status == cli.EXIT_OK
+    assert opener.workers == [1, 3]
+    with pytest.raises(SystemExit):
+        await fxtr(opener, capsys, "run", doubled.name, "--workers", "0")
+    assert "not a positive number: '0'" in capsys.readouterr().err
+
+
+async def test_run_and_resume_pass_the_step_limit(
+    database: Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    opener = Opener(database)
+    status, _, _ = await fxtr(opener, capsys, "run", doubled.name, "--input", "x=1")
+    assert status == cli.EXIT_OK
+    status, _, _ = await fxtr(
+        opener, capsys, "run", doubled.name, "--input", "x=1", "--max-concurrency", "1024"
+    )
+    assert status == cli.EXIT_OK
+    async with a_client(database, *FUNCTIONS) as client:
+        job = await client.jobs.create(doubled, {"x": Array.scalar(1, int)})
+    status, _, _ = await fxtr(opener, capsys, "resume", str(job), "--max-concurrency", "64")
+    assert status == cli.EXIT_OK
+    assert opener.max_concurrency == [None, 1024, 64]
+    assert opener.workers == [1, 1, 1]
+    with pytest.raises(SystemExit):
+        await fxtr(opener, capsys, "run", doubled.name, "--max-concurrency", "0")
+    assert "not a positive number: '0'" in capsys.readouterr().err
+
+
+def test_the_launch_help_shows_the_runners_defaults(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Wide enough that argparse keeps the default on one line.
+    monkeypatch.setenv("COLUMNS", "200")
+    with pytest.raises(SystemExit):
+        cli._parse(["run", "--help"])  # pyright: ignore[reportPrivateUsage]
+    out = capsys.readouterr().out
+    assert f"in all workers together (default: {RunLimits().steps})" in out
+    assert f"workflow bodies stay in this process (default: {RunLimits().workers})" in out
 
 
 async def test_a_run_whose_job_stops_exits_1_with_the_errors(

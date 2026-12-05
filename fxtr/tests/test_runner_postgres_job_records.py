@@ -110,6 +110,65 @@ async def once_flaky(context: WorkflowContext, x: ArrayHandle[int]) -> ArrayHand
     return context.run_step("flaky", flaky, {"x": x})
 
 
+JUDGED: list[str] = []
+"""The transcripts that ``judge`` ran on, in order. A test reads it to see which steps ran."""
+
+TRANSCRIPTS_TYPE = ("[id: int]", str)
+
+
+@step(inputs={"rubric": str, "transcript": str}, output=str)
+async def judge(context: StepContext, rubric: str, transcript: str) -> str:
+    JUDGED.append(transcript)
+    return f"{rubric}: {transcript}"
+
+
+@workflow(inputs={"rubric": str, "transcripts": TRANSCRIPTS_TYPE}, output=TRANSCRIPTS_TYPE)
+async def judged(
+    context: WorkflowContext, rubric: ArrayHandle[str], transcripts: ArrayHandle[str]
+) -> ArrayHandle[str]:
+    """The work on one dataset: each transcript judged against the rubric."""
+    return context.run_step(
+        "judge", judge, {"rubric": rubric, "transcript": transcripts}, map_over=["id"]
+    )
+
+
+@workflow(
+    inputs={"rubric": str, "one": TRANSCRIPTS_TYPE, "two": TRANSCRIPTS_TYPE},
+    output=("[dataset: str, id: int]", str),
+)
+async def judged_together(
+    context: WorkflowContext,
+    rubric: ArrayHandle[str],
+    one: ArrayHandle[str],
+    two: ArrayHandle[str],
+) -> ArrayHandle[str]:
+    """The work on two datasets as children, each at the root that its own job ran under."""
+    first = context.run_child_workflow(
+        "one",
+        judged,
+        {"rubric": rubric, "transcripts": one},
+        override_cache_address_prefix="dataset-1",
+    )
+    second = context.run_child_workflow(
+        "two",
+        judged,
+        {"rubric": rubric, "transcripts": two},
+        override_cache_address_prefix="dataset-2",
+    )
+    return context.stack({"one": first, "two": second}, dim="dataset")
+
+
+@workflow(
+    inputs={"one": TRANSCRIPTS_TYPE, "two": TRANSCRIPTS_TYPE},
+    output=("[dataset: str, id: int]", str),
+)
+async def rolled_up(
+    context: WorkflowContext, one: ArrayHandle[str], two: ArrayHandle[str]
+) -> ArrayHandle[str]:
+    """The judgments of two datasets, taken as inputs and put side by side."""
+    return context.stack({"one": one, "two": two}, dim="dataset")
+
+
 async def exported(database: Database, path: Path, x: int = 3) -> tuple[JobID, JobID]:
     """Run a producer job and a reuser that hits its step in the cache, export the reuser to
     ``path``, and return both jobs."""
@@ -263,6 +322,74 @@ async def test_an_imported_jobs_results_are_adopted_and_reused(
         assert step.result_provenance.job_attempt.id == produced_by.id
         with pytest.raises(JobNotFoundError):
             await client.adopt_cache(JobID(uuid.uuid4()))
+
+
+async def test_a_workflow_reuses_imported_jobs_as_children_at_their_roots(
+    database: Database, elsewhere: Database, tmp_path: Path
+) -> None:
+    """Two jobs each judge one dataset, under roots of their own and with different rubrics. A
+    workflow in another project runs both as children at those roots. It reuses the results whose
+    request it repeats, and it is in cache conflict where its rubric differs."""
+    one = Array.from_items([((0,), "a"), ((1,), "b")], TRANSCRIPTS_TYPE)
+    two = Array.from_items([((0,), "c")], TRANSCRIPTS_TYPE)
+    old, new = Array.scalar("old", str), Array.scalar("new", str)
+    paths = [tmp_path / "one.car", tmp_path / "two.car"]
+    async with a_client(database, judge, judged) as client:
+        first = await client.run(judged, {"rubric": old, "transcripts": one}, root="dataset-1")
+        second = await client.run(judged, {"rubric": new, "transcripts": two}, root="dataset-2")
+        await client.export_job(first.job_id, paths[0])
+        await client.export_job(second.job_id, paths[1])
+    JUDGED.clear()
+    async with a_client(elsewhere, judge, judged, judged_together) as client:
+        for path in paths:
+            await client.adopt_cache(await client.import_job(path))
+        inputs = {"rubric": new, "one": one, "two": two}
+        together = await client.run(judged_together, inputs, root="together")
+        # The second dataset's result is reused. The first dataset was judged with the old
+        # rubric, so its steps do not run: the job stops on their cache conflicts.
+        assert together.state == "stopped" and JUDGED == []
+        assert [conflict.cache_address for conflict in together.cache_conflicts] == [
+            "dataset-1/judge[id:0]",
+            "dataset-1/judge[id:1]",
+        ]
+        resumed = await client.resume(together.job_id, overwrite_cache_conflicts=True)
+        assert (await resumed.wait()).state == "succeeded"
+        assert sorted(JUDGED) == ["a", "b"]
+        assert dict((await resumed.result()).items()) == {
+            ("one", 0): "new: a",
+            ("one", 1): "new: b",
+            ("two", 0): "new: c",
+        }
+
+
+async def test_a_job_takes_the_results_of_imported_jobs_as_its_inputs(
+    database: Database, elsewhere: Database, tmp_path: Path
+) -> None:
+    """Two jobs each judge one dataset, with different rubrics. A launcher in another project
+    reads their results and passes them to a workflow as its inputs. No step runs again, and
+    nothing compares the rubrics."""
+    one = Array.from_items([((0,), "a"), ((1,), "b")], TRANSCRIPTS_TYPE)
+    two = Array.from_items([((0,), "c")], TRANSCRIPTS_TYPE)
+    old, new = Array.scalar("old", str), Array.scalar("new", str)
+    paths = [tmp_path / "one.car", tmp_path / "two.car"]
+    async with a_client(database, judge, judged) as client:
+        first = await client.run(judged, {"rubric": old, "transcripts": one}, root="dataset-1")
+        second = await client.run(judged, {"rubric": new, "transcripts": two}, root="dataset-2")
+        await client.export_job(first.job_id, paths[0])
+        await client.export_job(second.job_id, paths[1])
+    JUDGED.clear()
+    async with a_client(elsewhere, judge, judged, rolled_up) as client:
+        results = [
+            await (await client.job(await client.import_job(path))).result() for path in paths
+        ]
+        together = await client.run(rolled_up, {"one": results[0], "two": results[1]})
+        assert together.state == "succeeded" and JUDGED == []
+        assert dict((await (await client.job(together.job_id)).result()).items()) == {
+            ("one", 0): "old: a",
+            ("one", 1): "old: b",
+            ("two", 0): "new: c",
+        }
+        assert await client.list_cache_entries() == []  # reading a result adopts nothing
 
 
 async def test_a_file_that_is_not_a_whole_record_is_refused(

@@ -26,7 +26,8 @@ async def a_request(
     body: bytes = b"",
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    """One request through ``app`` to :data:`HOST`: the status, headers, and body."""
+    """One request through ``app`` to :data:`HOST`: the status, headers, and body. ``path`` may
+    end in a query (``?a=1&b=2``)."""
     messages: list[Message] = []
     body_sent = False
     response_complete = anyio.Event()
@@ -45,13 +46,14 @@ async def a_request(
             response_complete.set()
 
     sent = {"host": HOST, **(headers or {})}
+    path, _, query = path.partition("?")
     scope = {
         "type": "http",
         "method": method,
         "path": path,
         "raw_path": path.encode(),
         "root_path": "",
-        "query_string": b"",
+        "query_string": query.encode(),
         "headers": [(k.lower().encode(), v.encode()) for k, v in sent.items()],
     }
     await app(scope, receive, send)

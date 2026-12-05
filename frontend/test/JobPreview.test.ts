@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { StepDoc } from '../src/types'
-import { compactLayout, stepSummary } from '../src/components/JobPreview'
+import { compactLayout, prepareFlow, stepSummary } from '../src/components/JobPreview'
 import { card } from './flowchartGraphs'
+import { inProgress, node, overviewOf, spawn } from './fixtures'
 
 const step = (kind: StepDoc['kind'], counts: Partial<NonNullable<StepDoc['progress']['counts']>> | null) =>
   ({
@@ -63,5 +64,21 @@ describe('compactLayout', () => {
     const placed = (steps: StepDoc[], layout: ReturnType<typeof compactLayout>) =>
       Object.fromEntries(layout.nodes.map((node) => [steps.find((step) => step.id === node.step.id)!.name, [node.x, node.y]]))
     expect(placed(swapped, compactLayout(swapped))).toEqual(placed(a, compactLayout(a)))
+  })
+})
+
+describe('prepareFlow', () => {
+  it('keeps the layout when a read changes only progress, and lays out again when the graph grows', () => {
+    const first = prepareFlow('job', overviewOf(inProgress(), 'v1'), [])
+    // The running seed finishes: a new version, with the same steps and edges.
+    const finished = inProgress({ spawns: [spawn('roll', ['a'], 'completed', 'cid-a'), spawn('roll', ['b'], 'completed', 'cid-b')] })
+    const progressed = prepareFlow('job', overviewOf(finished, 'v2'), [], first)
+    expect(progressed.layout).toBe(first.layout)
+    expect(progressed.level.steps.find((step) => step.name === 'roll')!.progress.counts!.done).toBe(2)
+    // A step that reads the last one appears.
+    const report = node('report', 'run_step', { params: { step_name: 'report', map_over: [], replicas: {} }, inputs: [{ label: 'x', identity: 'grade' }] })
+    const grown = prepareFlow('job', overviewOf(inProgress({ nodes: [...inProgress().nodes, report] }), 'v3'), [], first)
+    expect(grown.layout).not.toBe(first.layout)
+    expect(grown.layout.nodes).toHaveLength(first.layout.nodes.length + 1)
   })
 })

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {act} from 'react'
+import {act, Suspense, startTransition} from 'react'
 import {createRoot} from 'react-dom/client'
 import {afterEach, beforeEach, expect, it, vi} from 'vitest'
 import {InvocationPanel, declarePage, declareView, page, renderer} from 'fxtr-view'
@@ -95,6 +95,24 @@ it('opens a page from a panel with a location, at no location', async () => {
   const pageLink = {rel: {view: 'test.transcript', location: {kind: 'absolute' as const, location: null}}, params: {event: '42.61'}}
   await act(async () => state.follow(pageLink, step!.id))
   expect(ordered()).toEqual(['browses test.Rolls(/roll, seed=a)', 'browses test.transcript(event="42.61")'])
+})
+
+it('shows a page at no location when its link names none, as one read from text does, whatever it follows', async () => {
+  await mount()
+  await follow('(/roll)', {seed: 'a'})
+  const [step] = panels()
+  // Written with no location, a page reads back like a view at the same location as the one before.
+  expect(link('test.transcript(event=3)').rel.location).toEqual({kind: 'same'})
+  await act(async () => state.follow(link('test.transcript(event=3)', {event: 3}), step!.id))
+  expect(ordered()).toEqual(['browses test.Rolls(/roll, seed=a)', 'browses test.transcript(event=3)'])
+  // From the trace, whose own location is the level's.
+  await follow('test.transcript()', {event: 4})
+  expect(ordered()).toEqual(['browses test.transcript(event=4)'])
+  expect(showLinkProblem).not.toHaveBeenCalled()
+  // A page given a location names nothing.
+  await follow('test.transcript(/roll)', {event: 5})
+  expect(showLinkProblem).toHaveBeenCalledTimes(1)
+  expect(ordered()).toEqual(['browses test.transcript(event=4)'])
 })
 
 it('opens a pinned panel on Alt, which a plain click then leaves alone', async () => {
@@ -208,6 +226,80 @@ it('closes the panels following a closed panel, up to a pinned one, which follow
   expect(shown()).toEqual(['pinned test.Rolls/detail(/roll, point=2, seed=a)', 'browses invocation(/roll, seed=a)'])
   await act(async () => state.close(pinned))
   expect(shown()).toEqual([])
+})
+
+it('closes every browsing panel and keeps the pinned ones, which follow the roots', async () => {
+  await mount()
+  await follow('test.Rolls(/roll)', {seed: 'a'})
+  const first = panels()[0]!.id
+  await follow('test.Rolls/detail()', {point: 2}, first, {pin: true})
+  const pinned = panels()[1]!.id
+  await follow('invocation()', {}, pinned)
+  await follow('test.Rolls/detail()', {point: 1}, first)
+  expect(ordered()).toEqual([
+    'browses test.Rolls(/roll, seed=a)',
+    'browses test.Rolls/detail(/roll, point=1, seed=a)',
+    'pinned test.Rolls/detail(/roll, point=2, seed=a)',
+    'browses invocation(/roll, seed=a)',
+  ])
+  await act(async () => state.leaveLevel())
+  expect(ordered()).toEqual(['pinned test.Rolls/detail(/roll, point=2, seed=a)'])
+  expect(panels()[0]!.prevId).toBeNull()
+  // With no browsing panel left, the layout stays the same object.
+  const before = state.columns
+  await act(async () => state.leaveLevel())
+  expect(state.columns).toBe(before)
+})
+
+it('closes the last browsing panel, or every one, onto a stack that reopens them as they were, until the panels change otherwise', async () => {
+  await mount()
+  await follow('test.Rolls(/roll)', {seed: 'a'})
+  const first = panels()[0]!.id
+  await follow('test.Rolls/detail()', {point: 2}, first, {pin: true})
+  const pinned = panels()[1]!.id
+  await follow('invocation()', {}, pinned)
+  const all = [
+    'browses test.Rolls(/roll, seed=a)',
+    'pinned test.Rolls/detail(/roll, point=2, seed=a)',
+    'browses invocation(/roll, seed=a)',
+  ]
+  expect(ordered()).toEqual(all)
+  const atStart = state.columns
+  await act(async () => state.reopenable.closeLast())
+  expect(ordered()).toEqual(all.slice(0, 2))
+  await act(async () => state.reopenable.closeLast())
+  expect(ordered()).toEqual([all[1]])
+  // Only pinned panels are left: nothing more closes.
+  await act(async () => state.reopenable.closeLast())
+  expect(ordered()).toEqual([all[1]])
+  await act(async () => state.reopenable.reopen())
+  expect(ordered()).toEqual(all.slice(0, 2))
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(atStart)
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(atStart)
+
+  // Closing every browsing panel is one entry.
+  await act(async () => state.reopenable.closeAll())
+  expect(ordered()).toEqual([all[1]])
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(atStart)
+
+  // Any other change empties the stack.
+  await act(async () => state.reopenable.closeLast())
+  await follow('invocation()', {}, pinned)
+  const after = state.columns
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(after)
+
+  // So does leaving the level, even when no browsing panel is left for it to close.
+  await act(async () => state.reopenable.closeAll())
+  expect(ordered()).toEqual([all[1]])
+  const left = state.columns
+  await act(async () => state.leaveLevel())
+  expect(state.columns).toBe(left)
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(left)
 })
 
 it('pins a panel where it is, at its address whole and every binding it has, and the panels after it follow it', async () => {
@@ -456,6 +548,15 @@ it('opens an entity alone at the params its link passes, and lights the link', a
   expect(state.linkState(selected({message: 3}), TRACE)).toEqual({selected: false, open: false})
 })
 
+it('opens the entity at a step\'s output at the params its link passes, as a coding agent\'s citation does', async () => {
+  await mount()
+  await act(async () => state.follow(link('(/judge.output)', {seed: 'a', selector}), TRACE))
+  expect(shown()).toEqual(['browses (/judge.output, seed=a, selector={"message":2})'])
+  const {resolution} = state.stateOf(panels()[0]!.id)
+  expect(resolution.target?.kind).toBe('value')
+  expect(resolution.viewParams).toEqual({seed: 'a', selector})
+})
+
 it('binds no level keys on a link from the trace to an entity', async () => {
   await mount({}, {...rootCenter, keys: {model: 'a'}})
   await act(async () => state.follow(selected(), TRACE))
@@ -493,4 +594,87 @@ it('pins an entity panel at its own params alone', async () => {
   await act(async () => state.pin(id))
   expect(panels()[0]!.own).toEqual({selector})
   expect(shown()).toEqual(['pinned (cid:cid1, selector={"message":2})'])
+})
+
+it('batched closes remove distinct panels and restore distinct snapshots', async () => {
+  await mount()
+  await follow('test.Rolls(/roll)', {seed: 'a'})
+  await follow('test.Rolls/detail()', {point: 2}, panels()[0]!.id)
+  const before = state.columns
+  await act(async () => {
+    state.reopenable.closeLast()
+    state.reopenable.closeLast()
+  })
+  expect(panels()).toHaveLength(0)
+  await act(async () => state.reopenable.reopen())
+  expect(panels()).toHaveLength(1)
+  await act(async () => state.reopenable.reopen())
+  expect(state.columns).toBe(before)
+})
+
+it('changing a pinned panel and reopening cannot restore its old content', async () => {
+  await mount()
+  await follow('test.Rolls(/roll)', {seed: 'a'}, TRACE, {pin: true})
+  const pinned = panels()[0]!.id
+  await follow('invocation()', {}, pinned)
+  await act(async () => state.reopenable.closeLast())
+  await act(async () => {
+    state.setOwn(pinned, {seed: 'b'})
+    state.reopenable.reopen()
+  })
+  expect(state.stateOf(pinned).resolution.params.seed).toBe('b')
+  expect(panels()).toHaveLength(1)
+})
+
+it('a pending edit cannot be silently overwritten by reopen', async () => {
+  let suspend = false
+  const pending = new Promise<never>(() => {})
+  function PendingHarness() {
+    state = useColumns({}, catalog, rootCenter)
+    if (suspend && allPanels(state.columns).some(panel => panel.own.seed === 'b')) throw pending
+    return null
+  }
+  await act(async () => root.render(<Suspense fallback={null}><PendingHarness /></Suspense>))
+  await follow('test.Rolls(/roll)', {seed: 'a'}, TRACE, {pin: true})
+  const pinned = panels()[0]!.id
+  await follow('invocation()', {}, pinned)
+  await act(async () => state.reopenable.closeLast())
+  const reopen = state.reopenable.reopen
+  suspend = true
+  await act(async () => startTransition(() => state.setOwn(pinned, {seed: 'b'})))
+  await act(async () => reopen())
+  suspend = false
+  await act(async () => root.render(<Suspense fallback={null}><PendingHarness /></Suspense>))
+  expect(state.stateOf(pinned).resolution.params.seed).toBe('b')
+})
+
+it('makes the panel a link opens the active panel, not the one it came from, and clears it when that panel closes', async () => {
+  await mount()
+  await follow('(/roll)', {seed: 'a'})
+  const [table] = panels()
+  expect(state.activePanelId.get()).toBe(table!.id)
+  // A row clicked in the table: its pointer down made the table active, then its link opens a panel.
+  state.activePanelId.set(table!.id)
+  await follow('test.Rolls/detail()', {point: 2}, table!.id)
+  const opened = panels().find((panel) => panel.id !== table!.id)!
+  expect(state.activePanelId.get()).toBe(opened.id)
+  await act(async () => state.close(opened.id))
+  expect(state.activePanelId.get()).toBe(null)
+})
+
+it('makes a panel already open active when a link shows its target there, as a row clicked again does', async () => {
+  await mount()
+  await follow('(/roll)', {seed: 'a'})
+  const [table] = panels()
+  await follow('test.Rolls/detail()', {point: 2}, table!.id)
+  const detail = panels().find((panel) => panel.id !== table!.id)!
+  // The row clicked again: its pointer down makes the table active, then its link uses the detail panel.
+  state.activePanelId.set(table!.id)
+  await follow('test.Rolls/detail()', {point: 2}, table!.id)
+  expect(panels()).toHaveLength(2)
+  expect(state.activePanelId.get()).toBe(detail.id)
+  // Nothing is left to fire later: an unrelated change keeps the panel the reader chose.
+  state.activePanelId.set(table!.id)
+  await act(async () => state.toggleCollapsed(detail.id))
+  expect(state.activePanelId.get()).toBe(table!.id)
 })

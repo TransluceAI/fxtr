@@ -8,3 +8,7 @@
 
 /* Why a panel shows nothing. */
 .problem { color: var(--fg-dim); font-size: var(--text-sm); }
+
+/* The active panel, which a browser find shortcut searches: a selection-blue ring inside its edge.
+   An outline, which paints over the panel's head and footer, where an inset shadow would not. */
+.isActive { outline: 1px solid var(--select-line); outline-offset: -1px; }

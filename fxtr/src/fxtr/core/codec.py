@@ -17,6 +17,7 @@ so this module converts references to ``cbrrr.CID`` before encoding and back aft
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator, Mapping, Sequence
 
 import cbrrr
@@ -115,6 +116,46 @@ def decode(data: bytes) -> FxtrDataValue:
         cbrrr.CbrrrDecodeError: If ``data`` is not valid, canonical DAG-CBOR.
     """
     return _from_cbrrr(cbrrr.decode_dag_cbor(data))
+
+
+type DagJsonValue = (
+    None | bool | int | float | str | list["DagJsonValue"] | dict[str, "DagJsonValue"]
+)
+"""A value in DAG-JSON form: plain JSON."""
+
+
+def to_dag_json(value: FxtrDataValue) -> DagJsonValue:
+    """Write a data value in DAG-JSON form (https://ipld.io/specs/codecs/dag-json/spec/).
+
+    DAG-JSON is the standard JSON form of DAG-CBOR. These are the rules:
+
+    - An ``EntityID`` becomes ``{"/": "<cid string>"}``. So a reference stays distinct from a
+      string.
+    - Bytes become ``{"/": {"bytes": "<base64, no padding>"}}``.
+    - Maps keep the canonical key order (:func:`canonical_map_items`).
+    - Every other value is the same in JSON.
+
+    A stored value never holds NaN or an infinity, because :func:`encode` refuses them.
+
+    Args:
+        value: The data value, for example from :func:`decode`.
+
+    Returns:
+        The value in DAG-JSON form. ``json.dumps`` can write the result.
+    """
+    match value:
+        case EntityID():
+            return {"/": value.cid_str()}
+        case bytes():
+            return {"/": {"bytes": base64.b64encode(value).decode().rstrip("=")}}
+        case None | bool() | int() | float() | str():
+            return value
+        case Mapping():
+            return {key: to_dag_json(item) for key, item in canonical_map_items(value)}
+        case Sequence():
+            return [to_dag_json(item) for item in value]
+        case _:
+            raise TypeError(f"Unsupported data value type: {type(value)}")
 
 
 def compute_cid(encoded: bytes) -> bytes:

@@ -48,6 +48,14 @@ export interface RowInvocation {
   failed?: boolean
 }
 
+/** A fixed column before the data columns. Its owner supplies the header and each complete `td`,
+ *  including the cell's interactions. The grid owns its width and column offsets. */
+export interface LeadingColumn {
+  width: number
+  header: ReactNode
+  cell: (row: TableRow) => ReactNode
+}
+
 interface Props {
   table: TablePage
   /** What clicking a row does; rows are not clickable when left out, and then each has an expand
@@ -90,6 +98,7 @@ interface Props {
    *  `LinkBase`. */
   linkCells?: boolean
   rowInvocation?: RowInvocation
+  leadingColumn?: LeadingColumn
   /** Whether an open panel shows what clicking the row opened (the row's own panel, or its
    *  invocation's): the row is lit in selection blue. No other row is, whatever its keys. */
   rowShown?: (row: TableRow) => boolean
@@ -114,6 +123,9 @@ interface Props {
  * A row standing for a failed invocation (`TableRow.failure`) has its key cells, then one cell
  * across the rest of the row with its error (the trailing cell red too, so the row is red from its
  * values on), and its modal shows the invocation's state, timing, whole error, and log lines.
+ *
+ * `leadingColumn` adds a fixed column before the data. Its cells and interactions belong to the
+ * caller. Column sizing leaves its width out of the space the data columns share.
  */
 export function TablePanel({
   table,
@@ -132,6 +144,7 @@ export function TablePanel({
   emptyText = 'no rows',
   linkCells = false,
   rowInvocation,
+  leadingColumn,
   rowShown,
   turnPage,
   className,
@@ -141,6 +154,7 @@ export function TablePanel({
   /** The column after the data's holding the expand buttons or the rows' invocations, and the
    *  column menu without a head. */
   const trailingColumn = expandable || !!rowInvocation || hideHead
+  const lead = leadingColumn ? 1 : 0
   useModifierHeld(!!onActivateRow && !hideRows)
   const { filters, sort, onFilters: setFilters, onSort: setSort, loading } = query
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set())
@@ -151,8 +165,8 @@ export function TablePanel({
   const columns = table.columns.filter((c) => !hidden.has(c.key))
   const keyColumns = columns.filter((c) => c.group === 'key')
   const valueColumns = columns.filter((c) => c.group === 'value')
-  /** Columns after the data's: the slack column, and the trailing one. */
-  const extra = (gridColumns ? 1 : 0) + (trailingColumn ? 1 : 0)
+  /** Columns besides the data's: the leading one, the slack column, and the trailing one. */
+  const extra = lead + (gridColumns ? 1 : 0) + (trailingColumn ? 1 : 0)
   const keyKind = (col: Column): DimKind | undefined =>
     col.group === 'key' ? dimKind(table, col.label) : undefined
 
@@ -170,8 +184,8 @@ export function TablePanel({
   }, [rows, padding])
 
   const { widthOf, guide, startResize, resize, endResize } =
-    useColumnWidths({ grid: gridColumns, columns, hasRows: rows.length > 0, scroller, headRow, body,
-      reserved: trailingColumn ? EXPAND_COL_W : 0 })
+    useColumnWidths({ grid: gridColumns, columns, hasRows: rows.length > 0, scroller, headRow, body, leading: lead,
+      reserved: (trailingColumn ? EXPAND_COL_W : 0) + (leadingColumn?.width ?? 0) })
 
   const expandedRow = table.rows.find((r) => r.id === expandedRowId) ?? null
 
@@ -250,6 +264,7 @@ export function TablePanel({
         <table className={cx(styles.table, onSelectRow && styles.isSelectable, onActivateRow && styles.isActivatable,
           hideRows && styles.isHeadOnly)}>
           <colgroup>
+            {leadingColumn && <col style={{ width: leadingColumn.width }} />}
             {columns.map((col) => (
               <col key={col.key} style={{ width: widthOf(col) }} />
             ))}
@@ -258,6 +273,7 @@ export function TablePanel({
           </colgroup>
           <thead>
             <tr ref={headRow}>
+              {leadingColumn && <th className={styles.thValue}>{leadingColumn.header}</th>}
               {columns.map((col, index) => (
                 <HeaderCell
                   key={col.key}
@@ -272,7 +288,7 @@ export function TablePanel({
                   filter={filters[col.key] ?? ''}
                   onSort={() => toggleSort(col.key)}
                   onFilter={(value) => setFilters({ ...filters, [col.key]: value })}
-                  onResizeStart={() => startResize(col, headRow.current!.cells[index]!.offsetLeft)}
+                  onResizeStart={() => startResize(col, headRow.current!.cells[lead + index]!.offsetLeft)}
                   onResize={(delta) => resize(col, delta)}
                   onResizeEnd={() => endResize(col)}
                 />
@@ -303,6 +319,7 @@ export function TablePanel({
                   draggable={onDragRow !== undefined}
                   onDragStart={onDragRow && ((event) => onDragRow(row.id, event))}
                 >
+                  {leadingColumn?.cell(row)}
                   {(row.failure ? keyColumns : previewed.length > 0 ? columns.filter((col) => !previewed.includes(col)) : columns).map((col) => (
                     <td key={col.key} className={cellClass(col, row)}>
                       <CellSummary value={row.cells[col.key] ?? null} at={linkCells && col.group === 'value' ? cellPlace(table, row, col) : undefined} />

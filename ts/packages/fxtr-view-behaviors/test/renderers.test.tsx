@@ -17,7 +17,7 @@ import { usageLine, rolloutUsageLine } from "../src/messages";
 
 const registry = dispatchRegistry(behaviorsRenderers);
 const tag = (name: string) => `org.transluce.behaviors.${name}.v1`;
-const REASONING = "org.transluce.behaviors.ContentReasoning.v2";
+const REASONING = "org.transluce.behaviors.ContentReasoning.v3";
 function message(role: "user" | "assistant", text: string): MessageData {
   return {
     $type: tag(role === "user" ? "UserMessage" : "AssistantMessage"), role,
@@ -80,7 +80,7 @@ it("marks the message a selector picks, counting turn by turn, and ignores one o
   expect(marked({})).toEqual([]);
 });
 
-it("opens an agent run at the transcript, message and lines a selector picks, a tool call being one line", () => {
+it("opens an agent run at the transcript, message and lines a selector picks, a call with no argument shown below being one line", () => {
   const talk = (name: string, ...texts: string[]) => ({ $type: TRANSCRIPT, name, description: null, metadata: {}, messages: texts.map((text) => message("assistant", text)) });
   const tooled = {
     $type: TRANSCRIPT, name: "tooled", description: null, metadata: {},
@@ -188,10 +188,13 @@ it("renders content variants and tool results without exposing opaque reasoning 
   const { container } = show({
     $type: TRANSCRIPT, name: "Tool session", description: null, metadata: {}, messages: [
       { $type: tag("AssistantMessage"), role: "assistant", content: [
-        { $type: REASONING, type: "reasoning", text: "Consider the lookup", form: "full", reasoning_state: null },
-        { $type: REASONING, type: "reasoning", text: "", form: "summary",
+        { $type: REASONING, type: "reasoning", reasoning: "Consider the lookup", summary: "Looked it up", redacted: false, reasoning_state: null },
+        { $type: REASONING, type: "reasoning", reasoning: null, summary: "Only a summary", redacted: false, reasoning_state: null },
+        // A block stored with an earlier version of the type.
+        { $type: "org.transluce.behaviors.ContentReasoning.v2", type: "reasoning", text: "Stored earlier", form: "full", reasoning_state: null },
+        { $type: REASONING, type: "reasoning", reasoning: null, summary: null, redacted: false,
           reasoning_state: { $type: tag("AnthropicSignature"), signature: "opaque-signature" } },
-        { $type: REASONING, type: "reasoning", text: "", form: "redacted",
+        { $type: REASONING, type: "reasoning", reasoning: null, summary: null, redacted: true,
           reasoning_state: { $type: tag("AnthropicRedactedThinking"), data: "encrypted-payload" } },
         { $type: tag("ContentToolUse"), type: "tool_use", id: "call-1", name: "lookup", input: {}, parse_error: "Invalid JSON arguments" },
       ] },
@@ -204,11 +207,15 @@ it("renders content variants and tool results without exposing opaque reasoning 
   expect(screen.getByText("Tool call · lookup").closest("details")?.open).toBe(true);
   expect(screen.getByText("Tool error")).toBeTruthy();
   expect(screen.getByText("Invalid JSON arguments")).toBeTruthy();
-  expect(screen.getByText("Reasoning")).toBeTruthy();
+  expect(screen.getAllByText("Reasoning")).toHaveLength(3);
   expect(screen.getByText("Consider the lookup")).toBeTruthy();
-  expect(screen.getByText("Reasoning summary")).toBeTruthy();
+  expect(screen.getByText("Reasoning summary from the provider")).toBeTruthy();
   expect(screen.getByText("Reasoning redacted by provider.")).toBeTruthy();
-  expect(screen.getByText("No summary text recorded.")).toBeTruthy();
+  expect(screen.getByText("No reasoning text recorded.")).toBeTruthy();
+  expect(screen.getByText("Summary from the provider")).toBeTruthy();
+  expect(screen.getByText("Looked it up")).toBeTruthy();
+  expect(screen.getByText("Only a summary")).toBeTruthy();
+  expect(screen.getByText("Stored earlier")).toBeTruthy();
   expect(screen.getByText("No content recorded.")).toBeTruthy();
   expect(container.textContent).not.toContain("encrypted-payload");
   expect(container.textContent).not.toContain("opaque-signature");
@@ -318,7 +325,7 @@ describe("a rollout still being produced", () => {
   const streaming = rolloutWith([
     answered,
     inFlight(
-      { $type: REASONING, type: "reasoning", text: "Thinking it", form: "summary", reasoning_state: null },
+      { $type: REASONING, type: "reasoning", reasoning: null, summary: "Thinking it", redacted: false, reasoning_state: null },
       { $type: tag("ContentText"), type: "text", text: "Second ans" },
       markPartial({ $type: tag("ContentToolUse"), type: "tool_use", id: "call_1", name: "search", input: null, parse_error: null }),
     ),

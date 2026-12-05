@@ -224,7 +224,6 @@ tr:hover .td-failure .row-expand, tr:focus-within .td-failure .row-expand { colo
 .invocation-mark.is-failed { color: var(--danger); }
 .spinner { animation: invocation-spin 0.9s linear infinite; }
 @keyframes invocation-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 /* A cell describing the data rather than holding it (an invocation's row count). */
 .table td.td-describes { color: var(--fg-dim); font-style: italic; }
 /* Focusable so `j`/`k` reach it once clicked; the lit row shows where they step from. */

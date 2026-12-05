@@ -1,10 +1,9 @@
 """Which jobs a viewer reader may show: :class:`JobScope`.
 
 A database holds many jobs, and they share one step cache and one entity store. A reader may be
-allowed to show only some of its jobs: the hub serves a project's tables to readers whose
-permissions cover some of the project's jobs, while ``fxtr view`` shows everything in the
-project's own database. The scope is the set of jobs a reader may show, and these rules make it
-the only thing a reader reveals:
+allowed to show only some of its jobs (:meth:`JobScope.of`), while ``fxtr view`` and the hub
+show every job of the database they read. The scope is the set of jobs a reader may show, and
+these rules make it the only thing a reader reveals:
 
 * Everything a job-keyed query returns is filtered by the scope before pagination (``jobs``,
   ``jobSummaries``). A job-keyed query for one job outside the scope answers exactly as it does
@@ -73,7 +72,7 @@ The raw entity routes ``GET /api/entity/{cid}`` and ``POST /api/entities`` follo
 reachability rule too. The scope is a value: :meth:`JobScope.all` is unrestricted (what
 ``fxtr view`` uses), :meth:`JobScope.of` names the allowed jobs, and the reader holding it
 (:class:`~fxtr.runner.postgres.debug_web.reader.ViewerReader`) is built per request by a caller
-that computed the set, the hub.
+that computed the set.
 """
 
 from __future__ import annotations

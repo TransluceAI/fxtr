@@ -32,7 +32,7 @@ def test_openrouter_api_fixes_the_endpoint_the_key_and_the_codec_variant(
         context=(
             UserMessage(content=(ContentText(text="hi"),)),
             AssistantMessage(
-                content=(ContentReasoning(text="hm", form="full"), ContentText(text="ok"))
+                content=(ContentReasoning(reasoning="hm", summary=None), ContentText(text="ok"))
             ),
         ),
         tools=(),

@@ -1,8 +1,10 @@
 # behaviors
 
 Chat-model rollouts, context policies, and typed conversation records for Python 3.12.4+. This is a
-separate package alongside `fxtr`, using fxtr for entity storage. See `CODE_OVERVIEW.md` for
-the source map.
+separate package alongside `fxtr`, using fxtr for entity storage. It also runs code in containers
+(`behaviors.rollouts.agents`), on a local Docker daemon, on Modal, or on AWS:
+[Running code in containers](../docs/behaviors/guides/sandboxes.mdx) is the guide to using that.
+See `CODE_OVERVIEW.md` for the source map.
 
 ## Setup
 
@@ -133,11 +135,8 @@ requires string dictionary keys, finite floats, and integers from `-2**64` throu
 agent runs. `ChatRolloutTranscriptProjection` in `behaviors.rollouts.chat` flattens a rollout into
 a transcript, including any unanswered context turn.
 
-Install `behaviors[docent]` to convert transcript trees into Docent data models or use
-`behaviors.implementations.docent.DocentReadingStep`. The reading step renders a Docent prompt
-against a transcript or agent run, calls an injected `ModelAPI`, and parses and validates the
-response and citations. It operates on ordinary Python objects without separate child save/load
-calls. Provider and Docent SDKs remain optional dependencies.
+Install `behaviors[docent]` to convert transcript trees into Docent data models with
+`behaviors.implementations.docent`. Provider and Docent SDKs remain optional dependencies.
 
 ## Judging
 
@@ -166,3 +165,88 @@ uv run --all-packages --all-extras pyright --project behaviors
 Unit tests use mocked providers. Live tests are excluded by default; opt in explicitly with
 `-m llm_integration` and provider credentials. Set `BEHAVIORS_TEST_ANTHROPIC_MODEL` or
 `BEHAVIORS_TEST_OPENAI_MODEL` to select models for those tests.
+
+The container tests in `behaviors/tests/rollouts/agents/` need the `docker` CLI with the compose
+plugin on `PATH`. The ones that start real containers are excluded by default as well; to run
+them you also need a running Docker daemon (Docker 28 or later, compose 2.24 or later, BuildKit)
+that can pull public images from Docker Hub and reach `pypi.org` (the egress tests fetch from
+it). They use the daemon your `DOCKER_HOST` or current Docker context selects:
+
+```bash
+uv run --package behaviors --extra models pytest -c behaviors/pyproject.toml behaviors/tests/rollouts/agents -m docker_integration
+```
+
+Run them serially (without `-n`): some remove images that others use, and some rely on startup
+timing that a parallel run upsets.
+
+`BEHAVIORS_TEST_DOCKER` runs them against a daemon other than your own: `dind` starts a
+Docker-in-Docker container on your daemon and reaches it over SSH (`ssh` and `ssh-keygen` must be
+on `PATH`), and `ssh://user@host[:port]` uses a remote daemon (`BEHAVIORS_TEST_DOCKER_SSH_KEY`
+names its key). `test_remote_docker_integration.py`, which breaks and re-establishes SSH tunnels,
+runs only against one of these:
+
+```bash
+BEHAVIORS_TEST_DOCKER=dind uv run --package behaviors --extra models pytest -c behaviors/pyproject.toml behaviors/tests/rollouts/agents/test_remote_docker_integration.py -m docker_integration
+```
+
+Running environments on Modal VM sandboxes (`behaviors.rollouts.agents.modal_vm`) needs the
+`modal` extra, a Modal token (`modal token new`, or `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`),
+and the `docker` CLI on the driver; no local daemon. The live tests that do so are excluded by
+default too. One of them fetches from `pypi.org` through an egress allowlist, and one
+waits out a driver timeout. They create VM sandboxes in the workspace's `behaviors-docker-hosts` app, billed to
+the workspace, and terminate them; the first run in a workspace also builds the VM image, which
+takes several minutes:
+
+```bash
+uv run --package behaviors --extra models --extra modal pytest -c behaviors/pyproject.toml behaviors/tests/rollouts/agents -m modal_integration
+```
+
+The store's live tests (`test_modal_store_integration.py`) create a Volume and a Dict named
+`behaviors-store-test-<random>` and delete them, with every snapshot they cached, at the end.
+Run the Modal tests serially as well.
+
+On Modal, `modal_docker_provider` keeps built images in the installation's store: a Volume and a
+Dict, both named `behaviors-images` unless a `ModalStore` passed as `store=` names others (created
+on first use, in the Modal environment the provider uses). Unpinned images are deleted after the
+idle period (7 days by default) by a janitor, a scheduled Modal Function deployed once per
+installation with the same names:
+
+```bash
+BEHAVIORS_STORE_VOLUME=behaviors-images BEHAVIORS_STORE_DICT=behaviors-images \
+  uv run --package behaviors --extra modal modal deploy -m behaviors.rollouts.agents.modal_vm.janitor_app
+```
+
+`BEHAVIORS_STORE_IDLE_DAYS` (default 7), `BEHAVIORS_JANITOR_PERIOD_HOURS` (default 6) and
+`BEHAVIORS_JANITOR_APP` (default `behaviors-images-janitor`) are read at deploy time too.
+Without the janitor nothing is deleted. One pass can also be run by hand:
+`anyio.run(reclaim_once, ModalStore(...))` from `behaviors.rollouts.agents.modal_vm.janitor`.
+
+Running environments on EC2 (`behaviors.rollouts.agents.ec2`) needs the `ec2` extra, an
+installation in the AWS account and Region, and the `docker` and `ssh` CLIs on the driver. Set one
+up, and bake the host image its leases boot, with credentials allowed to create VPCs, IAM roles
+and the rest of the stack (drivers then act as the stack's driver role, which `setup` prints):
+
+```bash
+uv run --package behaviors --extra ec2 behaviors-ec2 setup --region us-west-2 --ecr-endpoints on --alarm-email you@example.com
+uv run --package behaviors --extra ec2 behaviors-ec2 bake-ami --region us-west-2
+```
+
+A new installation needs `--alarm-email` or `--no-alarm-email`, and runtime hosts need
+`--ecr-endpoints on` (off for a new installation otherwise).
+
+`behaviors-ec2 --help` lists the rest (`doctor`, `maintenance`, `destroy`, pins, the reclamation
+report, per-machine driver credentials). Run `setup` again after updating behaviors to deploy a
+newer template, and `bake-ami` again when leases report no published host image (an image baked
+by an older version may lack a feature leases now require). The installation's janitor deletes
+registry artifacts that are unpinned and unused for 7 days.
+
+The live EC2 tests lease and terminate real instances, billed to the account. They need AWS
+credentials that may assume the installation's driver role and the Region passed explicitly; the
+installation is `BEHAVIORS_EC2_STACK`, or `behaviors-ec2`. `test_ec2_to_modal_integration.py` also
+needs a Modal token. The two that exercise an egress allowlist lease a second, small instance
+each (the host's relay), which pulls the relay's image from Docker Hub and reaches `pypi.org`
+and `python.org`. Run them serially:
+
+```bash
+AWS_REGION=us-west-2 uv run --package behaviors --extra models --extra ec2 --extra modal pytest -c behaviors/pyproject.toml behaviors/tests/rollouts/agents -m ec2_integration
+```

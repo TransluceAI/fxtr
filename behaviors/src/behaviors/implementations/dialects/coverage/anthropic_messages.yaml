@@ -16,7 +16,7 @@
 #   BEHAVIORS_UPDATE_CODEC_COVERAGE=1 pytest tests/dialect_coverage
 
 dialect: anthropic_messages
-schema: "anthropic 2.10.0 anthropic.types.beta.message_create_params.MessageCreateParamsBase"
+schema: "anthropic 2.16.0 anthropic.types.beta.message_create_params.MessageCreateParamsBase"
 paths: 7455
 verdicts: {"ok": 293, "known_loss": 7159, "unprobed": 3}
 rows:

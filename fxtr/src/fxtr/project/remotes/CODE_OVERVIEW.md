@@ -8,7 +8,7 @@ of fxtr, only `project/cli.py` imports this package. The hooks it uses elsewhere
 ```
 remotes/
 ├── __init__.py      Remote (the push and pull flow, and the steps a kind implements), PushedJob,
-│                    Download, RemoteError, JOB_VISIBILITIES, the registry of kinds
+│                    Download, RemoteError, PROJECT_VISIBILITIES, the registry of kinds
 │                    (register_kind), remote_for, implied_remote, push_job and pull_job,
 │                    pull_command
 ├── files.py         the edits `fxtr remote` makes to the two configuration files
@@ -55,9 +55,14 @@ After an edit that can touch `pyproject.toml`, the commands run
 `LocalEnvironment.refresh_environment`, because uv treats any edit to that file as a change to the
 installed project. A failure there is a note, since the edit has succeeded.
 The commands need no database. `remote add --create` also makes the hub project
-(`HttpHubClient.create_project`) for the checkout's GitHub repository and project directory
-(`Environment.repository_binding`, `github_repository`), so it works in a fresh clone before
-`fxtr init`; anyone who can read the repository may. An SSH host name in the git remote's URL counts
+(`HttpHubClient.create_project`) for the checkout's repository and project directory
+(`Environment.repository_binding`, `hub_repository`), so it works in a fresh clone before
+`fxtr init`. A git remote outside GitHub uses its HTTPS clone URL (`git_clone_url`); so does a
+github.com remote with `--git` or `--read-token-stdin`, or when the hub answers
+`github_not_configured` (a hub without a GitHub App). The CLI reads a private remote's credential
+from the terminal or standard input and sends it only with project creation. When the person
+picks a project that exists in place of making one, the CLI says that the token was not saved
+and points to the project's sharing page. An SSH host name in the git remote's URL counts
 as GitHub when the user's SSH configuration resolves it to `github.com` (`ssh -G`), which is how a
 second GitHub account's key is usually set up. In a terminal the command first does what the hub
 needs, in the browser: it connects the computer (`hub_login.browser_login`), and it waits for the
@@ -75,8 +80,8 @@ nothing. They take the project and the environment from the client
 
 **One job per push or pull, the same way on every kind.** `Remote.push` and `Remote.pull` are
 the flow; a kind implements the steps that differ. A push calls the kind's `check_push` (what the
-push asks for that the kind cannot do, refused before anything is exported: a visibility on a
-kind without one, an invalid OCI tag; the `hub` kind checks its credentials and role here),
+push asks for that the kind cannot do, refused before anything is exported: an invalid tag;
+the `hub` kind also checks its credentials and role here),
 exports the job to
 a temporary file, reads it (`read_record`), refuses a record naming a commit the checkout lacks
 (`Environment.missing_commits`, where git would fail with its own message), pushes the commits to
@@ -118,16 +123,14 @@ URL it uses `default_hub_url` (`DEFAULT_HUB_URL`, `https://hub.transluce.org`, o
 `FXTR_HUB_URL`), as `remote add` does. `--no-browser` prints the confirmation link;
 `--token-stdin` reads a provisioned credential from standard input. It does not open a project
 client. `fxtr remote add|list|rename|remove|set-default` call `remotes/files.py`
-(above) and open no client either. `push
---visibility` and `fxtr hub visibility JOB LEVEL` set who can read a job on a hub
-(`Remote.push` and `Remote.set_visibility`, which only the `hub` kind implements; every other
-kind refuses a visibility with a `RemoteError`).
+(above) and open no client either. `fxtr hub visibility LEVEL` sets who reads a hub remote's
+project and its jobs (`Remote.set_visibility`, which only the `hub` kind implements; every other
+kind refuses it with a `RemoteError`).
 
 ## The `hub` kind
 
 The hub client validates tag names with `check_tag` and checks credentials and contribution
-access before exporting a job or pushing commits. A push reports the visibility from its sync
-receipt; an unchanged push uses the job metadata it read before skipping the upload.
+access before exporting a job or pushing commits.
 
 **Jobs are synced to a fxtr hub, commits go to a git remote** (`remotes/hub.py`, whose
 docstring is the reference). A hub project holds each job once: the facts of its record merged
@@ -141,18 +144,16 @@ to merge it (the upload becomes `synced`, and its answer carries the hub's recor
 sync committed it, which is `PushedJob.version`) or refuse it (`record_conflict`: someone pushed
 the job in between, or resumed it on both sides, reported as "pull it first", and for the second
 case what `--replace` and a new job do; a missing pin, a limit, a malformed record).
-The upload's idempotency key is a hash of the file, the expected record cid, the attachments
-identity, and any visibility asked for, so a retried push finds the upload it made and sends
+The upload's idempotency key is a hash of the file, the expected record cid, and the
+attachments identity, so a retried push finds the upload it made and sends
 only the bytes the hub lacks, in requests of at most `SEND_CHUNK_BYTES`; an upload an earlier
 push left failed or expired is passed over for one keyed after it (at most
-`MAX_PASSED_OVER_UPLOADS` times, then the hub is given up). A visibility asked for goes with the
-upload, and the hub applies it to a job it did not hold; for a job it holds, the push sets it
-once synced. Each tag the push names is then set on the hub, moved only from where the push
+`MAX_PASSED_OVER_UPLOADS` times, then the hub is given up). Each tag the push names is then set on the hub, moved only from where the push
 saw it (compare-and-swap); a tag not set, for whatever reason, is reported with the synced
 job, which stands. A push returns the job's id as its `ref`. The kind's `download` resolves its
 reference (`HubRemote._resolve`) to a job id: a UUID or `owner/repo/<uuid>` (or `repo/<uuid>`)
 is parsed, not looked up, and `HubRemote.job_id` checks the repository, without case, against
-the checkout's GitHub origin (`Environment.repository_binding`), never selecting the hub project
+the checkout's git origin (`Environment.repository_binding`), never selecting the hub project
 by it; anything else names a tag, and `tag:<name>` a tag whose name looks like a job
 reference. `fxtr push` takes
 the same job references, through `HubRemote.job_id`, when the remote is a hub. `download` then

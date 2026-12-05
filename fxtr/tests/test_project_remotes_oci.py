@@ -192,14 +192,10 @@ async def test_a_record_naming_a_commit_this_checkout_lacks_is_refused_before_pu
     assert registry.manifests == {} and environment.pushed == []
 
 
-async def test_a_registry_takes_no_job_visibility(database: Database) -> None:
-    registry = FakeRegistry()
-    async with a_client(database, double, doubled) as client:
-        remote = oci_remote(database, registry, FakeEnvironment())
-        job = (await client.run(doubled, {"x": Array.scalar(1, int)})).job_id
-        with pytest.raises(RemoteError, match="only to a hub remote"):
-            await remote.push(client, job, visibility="private")
-    assert registry.tags == {}
+async def test_a_registry_has_no_project_visibility(database: Database) -> None:
+    remote = oci_remote(database, FakeRegistry(), FakeEnvironment())
+    with pytest.raises(RemoteError, match="only to a hub remote's project"):
+        await remote.set_visibility("public")
 
 
 async def test_a_push_without_tags_sets_the_default_tag_and_tags_move(

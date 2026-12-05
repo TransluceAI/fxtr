@@ -53,6 +53,8 @@ interface Props {
  * card of details) and, along its bottom edge while anything is left to finish, its progress line
  * (`ProgressLine`); the failed count lists the card's failed invocations and their errors alone,
  * and then every invocation again (its colours inverted while on, as a sliced key's are).
+ * A workflow's rows lead with a button showing the level of their invocation in the trace
+ * (`CardTable`'s `WorkflowTraceColumn`), whether it is called once or mapped.
  * A segmented control floating just above a run's table, at its right, chooses what the foot lists
  * (`ModeSwitch`), for a run whose invocations produce several rows each; one whose invocations each
  * produce one row lists its invocations alone, with their rows' values.
@@ -86,6 +88,7 @@ export const StepCard = memo(function StepCard({
 
   const run = useSelectedRun(step, slice)
   const views = useProjectViews(step)
+  // A workflow called once: its one invocation's level, undefined until the run is read.
 
   const { headRef, selectRef, tight } = useTightHead()
   const [failedOnly, toggleFailedOnly] = useFailedOnly(step)

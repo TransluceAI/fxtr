@@ -11,7 +11,7 @@
 .key { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 600; color: var(--fg); }
 .group > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; cursor: pointer; list-style: none; }
 .group > summary::-webkit-details-marker { display: none; }
-.chevron { flex: none; align-self: center; color: var(--fg-dim); transition: transform 0.1s; }
+.chevron { flex: none; align-self: center; color: var(--fg-dim); transform-origin: center; transition: transform 0.1s; }
 .group[open] > summary .chevron { transform: rotate(90deg); }
 .size { color: var(--fg-dim); font-family: var(--font-mono); font-size: var(--text-sm); }
 .children { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 0 4px; padding-left: 10px; border-left: 1px solid var(--line); }
@@ -29,33 +29,49 @@
 /* A warning or a problem line: blocks the judge was not sent, why an answer was invalid. */
 .warning { margin: 2px 0; font-size: var(--text-sm); }
 
-/* A field's name. When its schema describes it, it is underlined, and hovering or focusing it
-   shows a card under it with the description, what the field holds, and its parent's description.
-   The card ignores the pointer, so it closes the moment the pointer leaves the name. */
-.fieldKey { position: relative; }
+/* A field's name. When the field's schema describes the field, the name is underlined. The
+   reader hovers or focuses the name to see a `HoverCard` (fxtr-view-kit) with the field's full key,
+   its description, what it holds, and its parent's description, one line each. */
 .fieldKey[data-described] { cursor: help; text-decoration: underline dotted var(--fg-faint); text-underline-offset: 3px; }
 .fieldKey[data-described]:hover, .fieldKey[data-described]:focus-visible { text-decoration-color: var(--fg); outline: none; }
-.hoverCard { display: none; position: absolute; z-index: 2; top: calc(100% + 4px); left: 0; width: 300px; max-width: 80vw; pointer-events: none; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--bg); box-shadow: var(--shadow-md); color: var(--fg); font-family: var(--font-sans); font-size: var(--text-sm); font-weight: 400; line-height: 1.45; text-transform: none; letter-spacing: normal; white-space: normal; }
-.fieldKey:hover .hoverCard, .fieldKey:focus-visible .hoverCard { display: block; }
-.hoverCard > span { display: block; }
+.hoverName, .hoverLine, .hoverType, .hoverParent { display: block; }
 .hoverName { font-family: var(--font-mono); font-weight: 600; margin-bottom: 3px; }
 .hoverType { margin-top: 5px; color: var(--fg-dim); }
 .hoverParent { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--fg-dim); }
 
 /* A citation chip is pale blue at rest, and filled while what it opens is open. In prose it shows
-   a quotation mark (`quote`); as a field's whole value it names what it cites (`cite`). */
+   the cited message's number, a short address or a quotation mark (`quote`); as a field's whole
+   value it names what it cites (`cite`). */
 .cite { font: inherit; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--select-fg); background: var(--select-bg); border: 1px solid var(--select-line); border-radius: 3px; padding: 0 4px; cursor: pointer; }
 .cite:hover { background: var(--select-bg-strong); }
 .cite[aria-pressed="true"], .cite[aria-pressed="true"]:hover { background: var(--select-accent); border-color: var(--select-accent); color: var(--bg); }
-.quote { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 18px; padding: 0; border: 0; border-radius: 4px; vertical-align: -3px; background: var(--select-bg); color: var(--select-fg); cursor: pointer; }
+/* A citation in prose: the cited message's number, a short address, or a quotation mark
+   (`citationChipText` in judgment.tsx), at least as wide as it is tall. */
+.quote { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 18px; padding: 0 4px; box-sizing: border-box; border: 0; border-radius: 4px; vertical-align: 1px; font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1; white-space: nowrap; background: var(--select-bg); color: var(--select-fg); cursor: pointer; }
 .quote:hover { background: var(--select-bg-strong); }
 .quote[aria-pressed="true"] { background: var(--select-accent); color: var(--bg); }
+
+/* A citation's hover card (`CitedLinesCard`): the citation's name and address, the cited
+   message's role, then its cited lines as the judge read them, the anchored part marked as the
+   conversation view marks it. */
+.citedLabel { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--fg-dim); }
+.citedRole { margin-top: 4px; font-size: var(--text-xs); color: var(--fg-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.citedLines { margin-top: 2px; font-family: var(--font-mono); font-size: var(--text-xs); white-space: pre-wrap; }
 
 /* A chip that opens a part of the judgment in a pane of its own, the size and colours of the
    viewer's own entity links beside it: neutral until the part is open, then selected. */
 .partChip { font: inherit; font-size: var(--text-sm); padding: 2px 7px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--bg); color: var(--fg); white-space: nowrap; cursor: pointer; }
 .partChip:hover { background: var(--muted-bg); }
 .partChip[aria-pressed="true"] { background: var(--select-bg); border-color: var(--select-line); color: var(--select-fg); }
+
+/* Controls share a heading with the content they affect, wrapping below it in narrow panels. */
+.sectionHeading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 12px; margin-bottom: 3px; }
+.sectionHeading > h3 { margin: 0; }
+.expandAll { display: flex; align-items: baseline; gap: 0 4px; color: var(--fg-dim); }
+.textButton { font: inherit; font-size: var(--text-sm); padding: 1px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--fg-dim); cursor: pointer; white-space: nowrap; }
+.textButton:hover { background: var(--hover); color: var(--fg); }
+.textButton:active { background: var(--hover-strong); }
+.textButton:focus-visible { outline: 2px solid var(--select-line); outline-offset: -1px; }
 
 /* The arguments `judge` was given, in its conversation pane: each name beside its value. */
 .arguments { margin: 0 0 4px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; align-items: baseline; font-size: var(--text-sm); }
@@ -68,8 +84,8 @@
 .collapsedSection { display: inline-block; vertical-align: top; }
 .collapsedSection > summary { display: inline-flex; align-items: baseline; padding: 0 6px; border: 1px solid var(--line); border-radius: 3px; background: var(--bg); color: var(--fg-dim); font-size: var(--text-sm); cursor: pointer; list-style: none; }
 .collapsedSection > summary::-webkit-details-marker { display: none; }
-/* A chevron that points right while the part is closed and down while it is open. */
-.collapsedSection > summary::before { content: "▸"; display: inline-block; width: 1em; transition: transform 0.1s; }
+/* Keep the triangle centered in a square, independent of the font's glyph and line metrics. */
+.collapsedSection > summary::before { content: ""; flex: none; align-self: center; width: 1em; height: 1em; background: currentColor; clip-path: polygon(25% 20%, 75% 50%, 25% 80%); transform-origin: center; transition: transform 0.1s; }
 .collapsedSection[open] > summary::before { transform: rotate(90deg); }
 .collapsedSection[open] { display: block; }
 .placeholder { font-family: var(--font-mono); font-weight: 600; color: var(--select-accent); }
@@ -87,3 +103,6 @@
 .text h3:first-child { margin-top: 0; }
 .text hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
 .text code { font-family: var(--font-mono); font-size: var(--text-sm); background: var(--muted-bg); padding: 0 3px; border-radius: 3px; }
+/* Fenced code, and a text that is all JSON: in a box that scrolls past 320px, as a tool call's
+   arguments do. */
+.text pre.code { margin: 0 0 10px; padding: 10px; max-height: 320px; overflow: auto; background: var(--bg-alt); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-sm); line-height: 1.4; }

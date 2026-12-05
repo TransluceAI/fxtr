@@ -12,6 +12,9 @@ import { outputSourceFor, useOutputPage } from './output'
 /** How many rows a card's table shows at once. */
 export const CARD_PAGE_SIZE = 10
 
+/** The glyph shapes of a run with work left. */
+const WORK_LEFT: ReadonlySet<string> = new Set(['running', 'queued', 'waiting'])
+
 const NO_FILTERS: Readonly<Record<string, string>> = Object.freeze({})
 const NO_ROWS: TableRow[] = []
 
@@ -20,14 +23,20 @@ const NO_ROWS: TableRow[] = []
  *  not. Failed invocations are listed alone only while the run has any: their switch, the card's
  *  failed count, goes away with them, and would otherwise leave the table listing none with no way
  *  back. A node that was not run lists its rows; a run whose invocations each produce one row lists
- *  its invocations, whose table holds those rows' values too. */
+ *  its invocations, whose table holds those rows' values too. A workflow's card whose mode the
+ *  reader has not chosen lists its invocations while its run has work left, so each invocation has
+ *  a row, and the button into its level, from the start; and its data once the run is done. */
 function forSlice(stored: CardTableState | undefined, sliceKey: string, step: StepDoc): CardTableState {
   const state: CardTableState = stored?.sliceKey === sliceKey ? stored
-    : { sliceKey, mode: stored?.mode ?? 'data', filters: stored?.filters ?? NO_FILTERS, sort: stored?.sort ?? null, offset: 0,
-      rowsShown: stored?.rowsShown ?? true, invocationFilters: stored?.invocationFilters ?? NO_FILTERS,
+    : { sliceKey, mode: stored?.mode ?? 'data', modePicked: stored?.modePicked ?? false, filters: stored?.filters ?? NO_FILTERS,
+      sort: stored?.sort ?? null, offset: 0, rowsShown: stored?.rowsShown ?? true, invocationFilters: stored?.invocationFilters ?? NO_FILTERS,
       invocationSort: stored?.invocationSort ?? null, failedOnly: stored?.failedOnly ?? false, invocationsOffset: 0, keysPick: null }
   if (step.browse === null && state.mode !== 'data') return { ...state, mode: 'data', failedOnly: false }
   if (step.browse !== null && oneRowEach(step) && state.mode !== 'invocations') return { ...state, mode: 'invocations' }
+  if (step.browse !== null && step.kind === 'workflow' && !state.modePicked) {
+    const mode = WORK_LEFT.has(step.progress.glyph.shape) ? 'invocations' : 'data'
+    if (state.mode !== mode) return { ...state, mode }
+  }
   const hasFailures = (step.progress.counts?.failed ?? 0) > 0
   return state.failedOnly && !hasFailures ? { ...state, failedOnly: false, invocationsOffset: 0 } : state
 }
@@ -65,8 +74,8 @@ export function useCardMode(step: StepDoc): [CardMode | null, (mode: CardMode) =
   const shown = state.rowsShown ? state.mode : null
   return [shown, (mode) => {
     if (mode === shown) update({ rowsShown: false })
-    else if (mode === state.mode) update({ rowsShown: true })
-    else update({ mode, rowsShown: true, failedOnly: false, invocationsOffset: 0 })
+    else if (mode === state.mode) update({ rowsShown: true, modePicked: true })
+    else update({ mode, modePicked: true, rowsShown: true, failedOnly: false, invocationsOffset: 0 })
   }]
 }
 
@@ -75,7 +84,7 @@ export function useCardMode(step: StepDoc): [CardMode | null, (mode: CardMode) =
 export function useFailedOnly(step: StepDoc): [boolean, () => void] {
   const { state, update } = useCardTableState(step)
   const toggle = () => update(state.failedOnly ? { failedOnly: false, invocationsOffset: 0 }
-    : { mode: 'invocations', failedOnly: true, invocationsOffset: 0, rowsShown: true })
+    : { mode: 'invocations', modePicked: true, failedOnly: true, invocationsOffset: 0, rowsShown: true })
   return [state.failedOnly, toggle]
 }
 

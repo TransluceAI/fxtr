@@ -283,7 +283,13 @@ def test_the_fingerprint_covers_linked_packages_and_skips_the_rest(tmp_path: Pat
 # ---- fxtr views build ----
 
 
-def no_client(project: Path | None, *, verify_environment: bool) -> Any:
+def no_client(
+    project: Path | None,
+    *,
+    verify_environment: bool,
+    workers: int = 1,
+    max_concurrency: int | None = None,
+) -> Any:
     raise AssertionError("fxtr views build opens no client")
 
 

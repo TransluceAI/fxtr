@@ -8,7 +8,10 @@ Each event is one JSON text message with a ``type``:
 - ``{"type": "job", "jobId", "workflowName", "resumed"}``: a job was just launched, or resumed when
   it has more than one job attempt. Its launcher announces it with ``POST /api/launches``
   (:func:`launch_request` reads the body; ``fxtr.project.viewer.announce_job`` sends it), and each
-  page decides whether to switch to it (``frontend/src/App.tsx``).
+  page decides whether to switch to it (``frontend/src/lib/launches.tsx``).
+- The same event with a ``fragment``: a coding agent asks each open page to show a viewer URL
+  (``open_in_viewer`` in :mod:`.job_inspector`). The page opens the job, shows the selected workflow
+  in the center, and adds the requested panels beside its own.
 
 :class:`EventHub` fans events out to the open sockets and counts them, which is how a launch learns
 whether any page heard it. A socket only sends: it ends when its page goes away, when it falls so
@@ -137,8 +140,14 @@ async def _cancel_when_gone(websocket: WebSocket, scope: anyio.CancelScope) -> N
     scope.cancel()
 
 
-def launch_request(body: bytes) -> JobID:
-    """The job a ``POST /api/launches`` body announces: JSON ``{"jobId": "<job id>"}``.
+def launch_request(body: bytes) -> tuple[JobID, str | None]:
+    """Read the job ID and optional viewer fragment from ``POST /api/launches``.
+
+    The body is JSON ``{"jobId": "<job id>"}``. A coding agent also sends ``"fragment"``: a viewer
+    URL's fragment without its leading ``#``.
+
+    Returns:
+        The job's id, and the fragment or None.
 
     Raises:
         ValueError: If the body is not that shape or the id is not a job id.
@@ -150,14 +159,20 @@ def launch_request(body: bytes) -> JobID:
     job_id = request.get("jobId") if isinstance(request, dict) else None
     if not isinstance(job_id, str):
         raise ValueError('the body must be {"jobId": "<job id>"}')
+    fragment = request.get("fragment")
+    if fragment is not None and not isinstance(fragment, str):
+        raise ValueError("fragment must be a string: a viewer URL's fragment")
     try:
-        return JobID(uuid.UUID(job_id))
+        return JobID(uuid.UUID(job_id)), fragment
     except ValueError:
         raise ValueError(f"malformed job id {job_id!r}") from None
 
 
-async def launch_event(client: LocalProjectClient, job_id: JobID) -> dict[str, Any] | None:
-    """The ``job`` event announcing job ``job_id``, ``None`` when the project has no such job."""
+async def launch_event(
+    client: LocalProjectClient, job_id: JobID, fragment: str | None = None
+) -> dict[str, Any] | None:
+    """The ``job`` event announcing job ``job_id``, with the fragment to show when given;
+    ``None`` when the project has no such job."""
     async with client.database.transaction(snapshot=True) as tx:
         try:
             job = await ledger.get_job(tx, job_id)
@@ -165,9 +180,12 @@ async def launch_event(client: LocalProjectClient, job_id: JobID) -> dict[str, A
             return None
         count = select(func.count()).select_from(job_attempts)
         attempts = (await tx.execute(count.where(job_attempts.c.job_id == job_id))).scalar_one()
-    return {
+    event: dict[str, Any] = {
         "type": "job",
         "jobId": str(job_id),
         "workflowName": job.workflow_name,
         "resumed": attempts > 1,
     }
+    if fragment is not None:
+        event["fragment"] = fragment
+    return event

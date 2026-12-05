@@ -16,9 +16,9 @@
 #   BEHAVIORS_UPDATE_CODEC_COVERAGE=1 pytest tests/dialect_coverage
 
 dialect: openai_responses
-schema: "openai 3.55.1 openai.types.responses.response_create_params.ResponseCreateParamsBase"
+schema: "openai 3.61.0 openai.types.responses.response_create_params.ResponseCreateParamsBase"
 paths: 1763
-verdicts: {"ok": 336, "known_loss": 1427}
+verdicts: {"ok": 339, "known_loss": 1424}
 rows:
   "access_programs": {"verdict": "ok", "fate": "extra", "treatment": "exact", "below": 1}
   "background": {"verdict": "ok", "fate": "extra", "treatment": "exact"}
@@ -360,14 +360,16 @@ rows:
   "input<array>[]<type=configuration_update>.id<null>": {"verdict": "known_loss", "fate": "dropped", "treatment": "normalized", "reasons": ["item:configuration_update: 1 'configuration_update' input item(s)", "normalized: null-valued item fields"]}
   "input<array>[]<type=configuration_update>.reasoning": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["item:configuration_update: 1 'configuration_update' input item(s)"], "below": 2}
   "input<array>[]<type=configuration_update>.text": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["item:configuration_update: 1 'configuration_update' input item(s)"], "below": 9}
-  "input<array>[]<type=reasoning>": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"]}
-  "input<array>[]<type=reasoning>.id": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"]}
-  "input<array>[]<type=reasoning>.summary": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"], "below": 2}
-  "input<array>[]<type=reasoning>.type": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"]}
-  "input<array>[]<type=reasoning>.content": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"], "below": 2}
+  "input<array>[]<type=reasoning>": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content"]}
+  "input<array>[]<type=reasoning>.id": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content"]}
+  "input<array>[]<type=reasoning>.summary": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content"], "below": 2}
+  "input<array>[]<type=reasoning>.type": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content"]}
+  "input<array>[]<type=reasoning>.content": {"verdict": "ok", "fate": "modeled", "treatment": "normalized", "reasons": ["normalized: ids of reasoning items with reasoning_text content and no encrypted_content"]}
+  "input<array>[]<type=reasoning>.content[].text": {"verdict": "ok", "fate": "modeled", "treatment": "exact"}
+  "input<array>[]<type=reasoning>.content[].type": {"verdict": "ok", "fate": "modeled", "treatment": "exact"}
   "input<array>[]<type=reasoning>.encrypted_content": {"verdict": "ok", "fate": "modeled", "treatment": "exact"}
-  "input<array>[]<type=reasoning>.encrypted_content<null>": {"verdict": "known_loss", "fate": "dropped", "treatment": "normalized", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content", "normalized: null-valued item fields"]}
-  "input<array>[]<type=reasoning>.status": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) without encrypted_content"]}
+  "input<array>[]<type=reasoning>.encrypted_content<null>": {"verdict": "known_loss", "fate": "dropped", "treatment": "normalized", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content", "normalized: null-valued item fields"]}
+  "input<array>[]<type=reasoning>.status": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["unsigned_reasoning: 1 reasoning item(s) with no reasoning_text content and no encrypted_content"]}
   "input<array>[]<type=compaction>": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["item:compaction: 1 'compaction' input item(s)"]}
   "input<array>[]<type=compaction>.encrypted_content": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["item:compaction: 1 'compaction' input item(s)"]}
   "input<array>[]<type=compaction>.type": {"verdict": "known_loss", "fate": "dropped", "treatment": "exact", "reasons": ["item:compaction: 1 'compaction' input item(s)"]}

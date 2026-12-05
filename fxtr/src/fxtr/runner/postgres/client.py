@@ -45,7 +45,7 @@ import signal
 import sys
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Self
 
@@ -99,6 +99,7 @@ from fxtr.runner.postgres.runner import (
     default_owner,
 )
 from fxtr.runner.postgres.status_queries import StepStateRecord
+from fxtr.runner.worker_pool import WorkerPool
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +304,7 @@ class LocalProjectClient(AsyncContextManagerMixin, ProjectClient):
         self._presses = 0  # Ctrl-C presses (or interrupt() calls) while entered
         self._stopped_by_interrupt = False  # the last press cancelled the block
         self._receiver_scope: anyio.CancelScope | None = None  # while entered, the receiver's
+        self._pool: WorkerPool | None = None  # while entered, with limits.workers > 1
 
     @classmethod
     def from_project(
@@ -357,7 +359,13 @@ class LocalProjectClient(AsyncContextManagerMixin, ProjectClient):
             if self._create_schema:
                 await self.database.create_schema()
             try:
-                async with anyio.create_task_group() as tg:
+                async with AsyncExitStack() as stack:
+                    if self._limits.workers > 1:
+                        # Entered before the jobs' task group, so it outlives every job's runner.
+                        self._pool = await stack.enter_async_context(
+                            WorkerPool(self._limits.workers, self.registry)
+                        )
+                    tg = await stack.enter_async_context(anyio.create_task_group())
                     self._tg = tg
                     self._receiver_scope = anyio.CancelScope()
                     if self._handle_sigint:
@@ -384,6 +392,7 @@ class LocalProjectClient(AsyncContextManagerMixin, ProjectClient):
             if self._stopped_by_interrupt:
                 raise KeyboardInterrupt
         finally:
+            self._pool = None
             await self.database.dispose()
 
     async def _receive_interrupts(self) -> None:
@@ -741,7 +750,9 @@ class LocalProjectClient(AsyncContextManagerMixin, ProjectClient):
         runner = JobRunner(
             self.database,
             job_attempt,
-            execute=in_process_executor(self.registry),
+            execute=(
+                in_process_executor(self.registry) if self._pool is None else self._pool.executor()
+            ),
             limits=self._limits,
             settings=self._settings,
             verify_determinism=(

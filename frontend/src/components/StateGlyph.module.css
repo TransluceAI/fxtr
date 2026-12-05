@@ -10,4 +10,3 @@
 /* A running glyph's spinner, at the pace of the table's. */
 .spinner { animation: glyph-spin 0.9s linear infinite; }
 @keyframes glyph-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }

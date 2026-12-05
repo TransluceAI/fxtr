@@ -1,0 +1,32 @@
+/* Outrank the grid's cell padding. The whole cell receives hover, including around the button. */
+:global(.table-panel) td.cell { padding: 0; text-align: center; }
+.header { display: block; color: var(--fg-faint); text-align: center; }
+.header svg { display: inline-block; vertical-align: middle; }
+.level-button {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-dim);
+  vertical-align: middle;
+  cursor: pointer;
+}
+/* Always shown as a button, so a workflow's rows say at a glance that they lead into it. */
+.level-button:enabled {
+  border-color: var(--line-strong);
+  background: var(--bg);
+  color: var(--fg);
+}
+/* Raise every button for the active invocation without changing the rows' colors. */
+tr:hover .level-button:enabled, .level-button[data-level-lit]:enabled, .level-button:focus-visible {
+  box-shadow: var(--shadow-sm);
+}
+.level-button:enabled:hover { border-color: var(--fg-dim); }
+.level-button:disabled { color: var(--fg-faint); cursor: default; }
+:global(.popover).level-card { min-width: 0; max-width: 400px; font-size: var(--text-sm); line-height: 1.45; color: var(--fg); }
+.level-card-head { font-weight: 600; }
+.level-card-note { margin-top: 2px; color: var(--fg-dim); }

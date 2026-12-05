@@ -45,11 +45,11 @@
  * way.
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { showLinkProblem } from '../lib/linkProblem'
 import { Store, useStableCallback } from '../lib/store'
 import {
-  AddressError, addressTitle, applyRelLocation, formatRel, isKeyValue, relLocationFor, sameLocation, sameValue, type Address,
+  AddressError, addressTitle, formatRel, isKeyValue, relLocationFor, sameLocation, sameValue, type Address,
   type Location, type Params, type Rel,
 } from './address'
 import {
@@ -80,7 +80,8 @@ import {
 import type { LinkTarget } from './drag'
 import type { KeyValue } from '../types'
 import { autoPlacement, type Decision, type Geometry } from './placement'
-import { isPage, parentViewOf, resolve, type Catalog, type Resolution } from './resolve'
+import { isPage, parentViewOf, relLocation, resolve, type Catalog, type Resolution } from './resolve'
+import { columnHistory, type ColumnHistory } from './columnHistory'
 
 
 /** Dim values the panels following a view show, on dims it does not bind. */
@@ -94,6 +95,13 @@ export interface PanelState {
   resolution: Resolution
   /** Where each binding comes from: `own`, the id of the panel before it that binds it, or `SLICE`. */
   sources: Readonly<Record<string, string>>
+}
+
+/** A step a panel shows: where it is (its step path, and the field path into its invocations'
+ *  records), and every binding the panel has. */
+export interface ShownStep {
+  location: Location & { root: 'step' }
+  env: Params
 }
 
 export interface LinkState {
@@ -131,11 +139,34 @@ export interface ColumnsState {
   /** The data a panel shows has no place at the path its address names, `text` as it resolved:
    *  close it, as `prune` would, if it browses and still resolves to `text`. */
   namesNothing: (panelId: string, text: string) => void
+  /** The reader moves the trace to another level: close every browsing panel, and keep the pinned
+   *  ones (`closeBrowsing`). It also forgets what the panel keys closed, which belongs to the
+   *  level left. Back brings the panels back with the level. */
+  leaveLevel: () => void
+  /** The closes the panel keys make, which `reopen` undoes (`panes/panelKeys.ts`). `closeLast`
+   *  closes the last browsing panel (`closeLastBrowsing`), and `closeAll` every browsing panel;
+   *  each keeps the layout before it (`columnHistory.ts`). `reopen` restores the last layout kept.
+   *  Any other change to the panels, and `leaveLevel`, forgets them. */
+  reopenable: { closeLast: () => void; closeAll: () => void; reopen: () => void }
   reset: () => void
   /** Where the hovered or dragged link would land, read by the columns' overlay. */
   highlight: Store<Decision | null>
   /** The panel last opened or used by a link, which the columns scroll into view. */
   reveal: Store<{ panelId: string; seq: number } | null>
+  /**
+   * The active panel, or null for none. A browser find shortcut searches the active panel
+   * (`panes/panelFindMode.ts`), and the panel draws a ring.
+   *
+   * A panel becomes active when the reader presses a pointer in it or moves keyboard focus into
+   * it (`DetailPane`), and when a link opens it or shows something in it (`follow`). It goes back
+   * to null when that panel closes, and when the reader presses a pointer outside every panel
+   * (`usePanelFindMode`). In panel find mode, that pointer down only leaves the mode.
+   *
+   * It is not `reveal`, which is a one-time request to scroll a panel into view: the active panel
+   * stays until a click or a link changes it. It is also not "selected" (`selectedBelowOf`,
+   * `LinkState.selected`), which is about what the panels following a view show.
+   */
+  activePanelId: Store<string | null>
   /** Set by the columns' view while mounted: the layout's geometry as measured now. */
   geometry: React.MutableRefObject<(() => Geometry) | null>
   /** What a panel or root resolves to now. */
@@ -156,6 +187,12 @@ export interface ColumnsState {
    *  within others left out: which light its card's views button. The same array until the panels
    *  change. */
   viewsShownOf: (stepPath: readonly string[]) => readonly string[]
+  /** The step the first panel in sequence that shows one shows (the browsing panel the trace's
+   *  links navigate, when it shows a step: it comes first); null when no panel shows a step (each
+   *  shows an entity by its cid, a page, or the experiment). Where a view opening goes in the
+   *  center when what it opens from does not say (`lib/urlState.ts`'s `impliedWorkflow` and
+   *  `impliedCard`). */
+  firstStep: ShownStep | null
   showsExperimentReadme: boolean
   anyOpen: boolean
   /** Panels from a link are still being checked (their levels loading): what is open is not yet
@@ -220,7 +257,7 @@ function resolveStored(stored: Stored, before: Before, catalog: Catalog): PanelS
   const sources = { ...inherited, ...Object.fromEntries(Object.keys(stored.own).map((name) => [name, 'own'])) }
   let location: Location | null
   try {
-    location = applyRelLocation(stored.rel.location, before?.state.address?.location ?? null)
+    location = relLocation(stored.rel, before?.state.address?.location ?? null, catalog.registry)
   } catch (error) {
     if (!(error instanceof AddressError)) throw error
     return unresolved(stored, env, sources, error.message)
@@ -267,10 +304,11 @@ export function relFor(address: Address, parent: Address | null): Rel {
 /** `initial`: the layout to open with, a history entry's or a link's (`check`: a link's, its panels
  *  checked against what they name). */
 export function useColumns(slice: Params, catalog: Catalog, center: Center, initial?: { columns: Columns; check: boolean }): ColumnsState {
-  const [columns, setColumns] = useState<Columns>(() => {
-    if (initial) reserveIds(initial.columns)
-    return initial?.columns ?? []
+  const [{ columns }, dispatch] = useReducer(columnHistory, initial?.columns ?? [], (columns): ColumnHistory => {
+    reserveIds(columns)
+    return { columns, closed: [] }
   })
+  const setColumns = useCallback((change: (columns: Columns) => Columns) => dispatch({ type: 'change', change }), [])
   /** Panels opened from a link (`initial.check`), not yet checked against what they name: each
    *  browsing one naming nothing closes once it resolves, and a toast says why, as a followed
    *  link's would. */
@@ -278,6 +316,12 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
   const [checking, setChecking] = useState(() => unchecked.current.size > 0)
   const [highlight] = useState(() => new Store<Decision | null>(null))
   const [reveal] = useState(() => new Store<{ panelId: string; seq: number } | null>(null))
+  const [activePanelId] = useState(() => new Store<string | null>(null))
+  // The active panel closed (its close button, the panel keys, a level change): none is active.
+  useLayoutEffect(() => {
+    const active = activePanelId.get()
+    if (active !== null && !findPanel(columns, active)) activePanelId.set(null)
+  }, [columns, activePanelId])
   const geometry = useRef<(() => Geometry) | null>(null)
   const measure = () => (geometry.current ?? fallbackGeometry)()
 
@@ -301,7 +345,7 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
     }
     let rel = target.rel
     try {
-      rel = { view: rel.view, location: { kind: 'absolute', location: applyRelLocation(rel.location, origin.address?.location ?? null) } }
+      rel = { view: rel.view, location: { kind: 'absolute', location: relLocation(rel, origin.address?.location ?? null, catalog.registry) } }
     } catch (error) {
       // Stored as it is, it resolves to the same problem, which the panel shows.
       if (!(error instanceof AddressError)) throw error
@@ -371,14 +415,18 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
     return { columns: prune(insertPanel(current, at, panel)), panelId: panel.id }
   }
 
-  /** The panel the last follow opened or used, published to `reveal` once the layout holding it has
-   *  rendered: the follow is worked out inside a state update, which must not set stores. */
+  /** The panel the last follow opened or used, published to `reveal` and made the active panel
+   *  once the layout holding it has rendered: the follow is worked out inside a state update,
+   *  which must not set stores. A follow that uses a panel already open leaves the layout as it
+   *  was, so `follows` counts the follows: it makes the effect run after each one. */
   const pendingReveal = useRef<{ panelId: string; seq: number } | null>(null)
+  const [follows, setFollows] = useState(0)
   useLayoutEffect(() => {
     if (pendingReveal.current === null) return
     reveal.set(pendingReveal.current)
+    activePanelId.set(pendingReveal.current.panelId)
     pendingReveal.current = null
-  }, [columns, reveal])
+  }, [columns, follows, reveal, activePanelId])
 
   const nextSeq = () => (reveal.get()?.seq ?? 0) + 1
 
@@ -399,6 +447,7 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
       pendingReveal.current = { panelId: next.panelId, seq }
       return next.columns
     })
+    setFollows((count) => count + 1)
   })
 
   /** Where a plain click on `target` from `originId` would land. */
@@ -476,7 +525,13 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
     }))
   const resize = useStableCallback((columnId: string, width: number) => setColumns((current) => resizeColumn(current, columnId, width)))
   const toggle = useStableCallback((panelId: string) => setColumns((current) => toggleCollapsed(current, panelId)))
-  const reset = useStableCallback(() => setColumns([]))
+  const leaveLevel = useCallback(() => dispatch({ type: 'leaveLevel' }), [])
+  const reopenable = useMemo(() => ({
+    closeLast: () => dispatch({ type: 'closeLast' }),
+    closeAll: () => dispatch({ type: 'closeAll' }),
+    reopen: () => dispatch({ type: 'reopen' }),
+  }), [])
+  const reset = useStableCallback(() => setColumns(() => []))
 
   // A panel from a link is checked once it resolves (no level it walks still loading): a browsing
   // one naming nothing closes, with its followers, and a toast says why.
@@ -555,6 +610,14 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
       const location = states.get(panel.id)!.address?.location
       return location?.root === 'step' && stepKey(location.steps) === stepKey(levelPath) && location.path[0] === 'output'
     })
+    let firstStep: ShownStep | null = null
+    for (const panel of ordered) {
+      const state = states.get(panel.id)!
+      const location = state.address?.location
+      if (location?.root !== 'step') continue
+      firstStep = { location, env: state.resolution.env }
+      break
+    }
     const nameOf = (id: string): string => {
       if (id === TRACE) return 'trace'
       if (id === RAIL) return 'rail'
@@ -572,6 +635,7 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
       showsReturnOf,
       showsStep: (stepPath: readonly string[]) => shownSteps.has(stepKey(stepPath)),
       viewsShownOf: (stepPath: readonly string[]) => viewsShown.get(stepKey(stepPath)) ?? NO_VIEWS,
+      firstStep,
       showsExperimentReadme: panels.some((panel) => states.get(panel.id)!.resolution.target?.kind === 'experiment_readme'),
       anyOpen: panels.length > 0,
     }
@@ -579,7 +643,7 @@ export function useColumns(slice: Params, catalog: Catalog, center: Center, init
 
   return {
     columns, follow, hover, move, close, pin, resizeColumn: resize, toggleCollapsed: toggle, history,
-    setAddress, setOwn, setBindings, namesNothing, reset, highlight, reveal, geometry, checking, ...derived,
+    setAddress, setOwn, setBindings, namesNothing, leaveLevel, reopenable, reset, highlight, reveal, activePanelId, geometry, checking, ...derived,
   }
 }
 

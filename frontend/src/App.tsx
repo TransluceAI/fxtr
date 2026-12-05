@@ -41,10 +41,11 @@ import {
 import { useScrollAnchor } from "./lib/scrollAnchor";
 import { useTabIcon } from "./lib/tabIcon";
 import { useFollowLaunches } from "./lib/launches";
+import { JobNavigation, type JobTarget } from "./lib/jobNavigation";
 import { OpenEntityContext } from "./lib/openEntity";
 import { CardSpotlightContext, createSpotlightStore, type CardSpotlight } from "./lib/cardSpotlight";
-import { Store, useStableCallback } from "./lib/store";
-import { indexSteps, levelTrail, mappedKeyOf } from "./lib/steps";
+import { Store, useStableCallback, useStoreSelector } from "./lib/store";
+import { indexSteps, levelPathname, levelTrail, mappedKeyOf } from "./lib/steps";
 import { OpenLevelContext, type LevelOpener } from "./lib/openLevel";
 import type { JobSummary, LevelRef } from "./types";
 import { DetailPane } from "./components/DetailPane";
@@ -75,20 +76,22 @@ import { RAIL, TRACE } from "./panes/columns";
 import { useColumns, type Center } from "./panes/useColumns";
 import { levelAt } from "./panes/resolve";
 import {
+  RETURN_CARD,
   centerView,
   EMPTY_URL_STATE,
   formatUrlState,
-  pageViewFrom,
+  impliedCard,
+  impliedWorkflow,
+  isImpliedWorkflow,
   parseUrlState,
-  snapshotState,
   urlPanelsOf,
-  type PageView,
   type UrlWorkflow,
   type ViewState,
 } from "./lib/urlState";
-import { UrlWriter } from "./lib/urlWriter";
 import { showLinkProblem, showLinkProblems } from "./lib/linkProblem";
 import { useJobCatalog } from "./panes/catalog";
+import { usePanelKeys } from "./panes/panelKeys";
+import { usePanelFindMode } from "./panes/panelFindMode";
 import { VIEWS, formatAddress, type Params } from "./panes/address";
 import type { LinkTarget } from "./panes/drag";
 import { nodeTarget, pageTarget } from "./lib/linkBase";
@@ -103,6 +106,7 @@ import { fetchJobPage, fetchJobSummary } from './api/graphql';
 import { useQuery } from './api/browse';
 import { keepQueryValue } from './api/useQuery';
 import { onViewerEvent } from './api/events';
+import { viewerConfig } from './config';
 
 /** The run replay, on the dev server only: a production build leaves it, and its module, out. */
 const RunReplay = import.meta.env.DEV ? lazy(() => import("./debug/RunReplay")) : null;
@@ -138,10 +142,6 @@ function fullyInView(scroller: HTMLElement, card: HTMLElement): boolean {
   );
 }
 
-/** The name a link gives the return card (`card=return`): no step can be called `return`, a
- *  keyword in Python. */
-const RETURN_CARD = "return";
-
 function scrollToCard(scroller: HTMLElement, card: HTMLElement) {
   const scrollBox = scroller.getBoundingClientRect();
   const cardBox = card.getBoundingClientRect();
@@ -167,16 +167,18 @@ export function App({ views }: { views: LoadedViews }) {
           </Suspense>
         </ErrorBoundary>
       </main>
-      <ViewerSettings />
       <Toasts />
     </>
   );
 }
 
-/** The job named in the URL hash, so a reload or a shared link lands on the same job, and changing
- *  it (back and forward among them) picks another. */
-function jobFromHash(): string | null {
-  return parseUrlState(window.location.hash).state.job;
+/** Open the job `id` at `fragment`, the viewer's URL fragment for it, on its own hub page when
+ *  this viewer is framed by a hub and shows another job; whether it did. */
+export function openOnHub(id: string, fragment: string): boolean {
+  const framed = viewerConfig().framedJob;
+  if (framed === null || id === framed.id) return false;
+  framed.open(id, fragment);
+  return true;
 }
 
 const jobSummaryKey = (jobId: string | null) => `job:${jobId}`;
@@ -188,82 +190,28 @@ function keepJobSummary(summary: JobSummary) {
 }
 
 function Jobs({ views }: { views: LoadedViews }) {
-  const [jobId, setJobId] = useState<string | null>(
-    () => jobFromHash(),
+  const [navigation] = useState(() => new JobNavigation());
+  const target = useStoreSelector(navigation, state => state.target);
+  const jobId = target.job;
+  const query = useQuery(
+    jobId === null ? `newest-job:${target.key}` : jobSummaryKey(jobId),
+    signal => jobId !== null ? fetchJobSummary(jobId, signal)
+      : fetchJobPage("", null, 1, signal).then(page => page.items[0] ?? null),
   );
-  const query = useQuery(jobSummaryKey(jobId), (signal) => jobId
-    ? fetchJobSummary(jobId, signal)
-    : fetchJobPage('', null, 1, signal).then((page) => page.items[0] ?? null));
   const job = query.value ?? null;
-  /** A link naming no job was come to by back, forward, or editing the hash, and the newest job is
-   *  being looked up for it; the number of the lookup, so only the last one counts. */
-  const [findingNewest, setFindingNewest] = useState<number | null>(null);
-  /** The job loaded is the one asked for: not the last one's summary kept while the next one's
-   *  loads, nor while the newest is being looked up. Until it is, the page shows that it is loading
-   *  rather than the job before, and writes nothing, since the URL is already the next job's. */
-  const asked = findingNewest === null && (jobId === null || job === null || job.id === jobId);
+  const asked = jobId === null || job === null || job.id === jobId;
   const jobs = job ? [job] : [];
+  useFollowLaunches(navigation, job?.id ?? null);
   useEffect(() => {
-    if (jobId === null && job) setJobId(job.id);
-  }, [jobId, job]);
-  // Launches switch the page to their jobs until someone picks one here (lib/launches.tsx).
-  // Not in a transition: one would keep the job before on screen until the next one has loaded.
-  const pick = useFollowLaunches(job?.id ?? null, setJobId);
-  /** The one writer of the URL and the history (`lib/urlWriter.ts`): this says which job is shown,
-   *  the job's view what it shows. */
-  const [urlWriter] = useState(() => new UrlWriter());
-  useEffect(() => () => urlWriter.dispose(), [urlWriter]);
+    if (job && asked) navigation.loaded(target, job.id);
+  }, [navigation, target, job?.id, asked]);
   useEffect(() => {
-    if (job && asked) urlWriter.showJob(job.id);
-  }, [job?.id, asked, urlWriter]);
-
-  /** Counts the history entries come to by back, forward, or an edited link: the job's view is
-   *  opened afresh from each (`JobView` reads the entry as it opens). */
-  const [entry, setEntry] = useState(0);
-  // Back, forward, or an edited link picks the job it names (the one shown, too: someone chose to
-  // stay on it), and opens its view afresh from the entry.
-  // An edited link fires both events: only `popstate` opens the view afresh, once.
-  useEffect(() => {
-    const picked = () => {
-      const id = jobFromHash();
-      if (id !== null) pick(id);
-    };
-    let lookups = 0;
-    const moved = () => {
-      urlWriter.popped();
-      const id = jobFromHash();
-      lookups += 1;
-      if (id === null) {
-        // A link naming no job means the newest, as on loading the page.
-        const lookup = lookups;
-        setFindingNewest(lookup);
-        fetchJobPage("", null, 1).then(
-          (page) => {
-            if (lookup !== lookups) return;
-            const newest = page.items[0];
-            setFindingNewest(null);
-            setEntry((current) => current + 1);
-            if (newest) pick(newest.id);
-          },
-          () => {
-            if (lookup === lookups) setFindingNewest(null);
-          },
-        );
-        return;
-      }
-      // In the render the pick is in, so the view does not open afresh before the job asked for
-      // is known: the one shown would open from the next one's entry.
-      setFindingNewest(null);
-      setEntry((current) => current + 1);
-      pick(id);
-    };
-    window.addEventListener("popstate", moved);
-    window.addEventListener("hashchange", picked);
+    window.addEventListener("popstate", navigation.popped);
     return () => {
-      window.removeEventListener("popstate", moved);
-      window.removeEventListener("hashchange", picked);
+      window.removeEventListener("popstate", navigation.popped);
+      navigation.dispose();
     };
-  }, [pick, urlWriter]);
+  }, [navigation]);
   // A resume or sync may finish between refreshes, so settled records must refresh too.
   useEffect(() => {
     const refresh = () => {
@@ -294,30 +242,22 @@ function Jobs({ views }: { views: LoadedViews }) {
         jobs={jobs}
         selectedId={job?.id ?? null}
         onSelect={(id, summary) => {
+          if (openOnHub(id, formatUrlState({ ...EMPTY_URL_STATE, job: id }))) return;
           if (summary) keepJobSummary(summary);
-          pick(id);
+          navigation.pick(id);
         }}
         // Opened as a link to the step's card is, so the job's view opens afresh at it.
         onOpenStep={(id, card, summary) => {
+          const fragment = formatUrlState({ ...EMPTY_URL_STATE, job: id, card });
+          if (openOnHub(id, fragment)) return;
           if (summary) keepJobSummary(summary);
-          window.location.hash = formatUrlState({ ...EMPTY_URL_STATE, job: id, card });
+          window.location.hash = fragment;
         }}
       />
       <LiveIndicator />
       <ViewsNotice problem={views.problem} />
     </>
   );
-  // The view opens afresh for each entry come to, once its job is the one asked for, with what
-  // the entry says to show of the job: worked out once per entry, and kept in an object this owns
-  // from its first render, which renders thrown away (the view suspending, and
-  // retried) do not undo, as they would a memo; so every retry opens with the same panels.
-  const [view] = useState(() => ({ key: "", opening: null as PageView | null }));
-  if (job && asked && view.key !== `${job.id}:${entry}`) {
-    view.key = `${job.id}:${entry}`;
-    view.opening = pageViewFrom(job.id, window.location.hash, window.history.state, window.innerHeight);
-  }
-  const viewKey = view.key;
-  const opening = view.opening;
   // While the job opens there is nothing to choose or browse, so its message has the whole space.
   if (!job && query.loading)
     return (
@@ -328,7 +268,7 @@ function Jobs({ views }: { views: LoadedViews }) {
   if (!job || !asked)
     return (
       <div className={styles.body}>
-        <aside className={styles.rail}>{picker}</aside>
+        <aside className={styles.rail}>{picker}<ViewerSettings /></aside>
           {query.error ? <Problem error={query.error instanceof Error ? query.error : new Error(String(query.error))} onRetry={query.reload} />
             : job ? <Loading what="Opening the job…" />
             : <Nothing what={jobId ? 'job not found' : 'no jobs recorded'} />}
@@ -336,10 +276,10 @@ function Jobs({ views }: { views: LoadedViews }) {
     );
   return (
     <ErrorBoundary
-      key={viewKey}
+      key={target.key}
       fallback={(error, reset) => (
         <div className={styles.body}>
-          <aside className={styles.rail}>{picker}</aside>
+          <aside className={styles.rail}>{picker}<ViewerSettings /></aside>
           <Problem error={error} onRetry={() => retryAndReset(reset)} />
         </div>
       )}
@@ -351,7 +291,13 @@ function Jobs({ views }: { views: LoadedViews }) {
           </div>
         }
       >
-        <JobView job={job} opening={opening} picker={picker} registry={views.registry} urlWriter={urlWriter} />
+        <JobView
+          job={job}
+          target={target}
+          picker={picker}
+          registry={views.registry}
+          navigation={navigation}
+        />
         <Shown />
       </Suspense>
     </ErrorBoundary>
@@ -361,41 +307,45 @@ function Jobs({ views }: { views: LoadedViews }) {
 /** One job, shown one workflow invocation at a time: the root's DAG, or a child's opened from it. */
 function JobView({
   job,
-  opening,
+  target,
   picker,
   registry,
-  urlWriter,
+  navigation,
 }: {
   job: JobSummary;
-  opening: PageView | null;
+  target: JobTarget;
   picker: React.ReactNode;
   registry: DispatchRegistry;
-  urlWriter: UrlWriter;
+  navigation: JobNavigation;
 }) {
-  /** What the URL, or the history entry, says to show of this job as it opens (`lib/urlState.ts`);
-   *  null when it names another (a job switched to starts afresh). */
-  const [initial] = useState(opening);
-  /** Every invocation opened below the root, outermost first; the breadcrumbs. */
-  const [trail, setTrail] = useState<readonly LevelRef[]>(initial?.view.trail ?? []);
-  /** Which breadcrumb is shown: 0 is the root, `k` is `trail[k - 1]`. */
-  const [depth, setDepth] = useState(initial?.view.depth ?? 0);
-  /** A link's center at a level below the root, until the levels on the way load and say which
-   *  invocation it is. */
-  const [pendingCenter, setPendingCenter] = useState<UrlWorkflow | null>(initial?.pending ?? null);
+  // The target keeps one opening snapshot through loading and Suspense retries.
+  const initial = target.opening;
+  const request = useStoreSelector(navigation, state => state.target === target ? state.request : null);
+  const [{ trail, depth, levelSource }, setLevel] = useState<{
+    /** Every invocation opened below the root, outermost first; the breadcrumbs. */
+    trail: readonly LevelRef[];
+    /** Which breadcrumb is shown: 0 is the root, `k` is `trail[k - 1]`. */
+    depth: number;
+    levelSource: "reader" | "link";
+  }>({ trail: initial.view.trail, depth: initial.view.depth, levelSource: "link" });
   /** The card a link names (`card` in the URL), kept until the level changes; `pending` until it
-   *  has been gone to, once its level is shown and the card is in it. */
-  const [linkedCard, setLinkedCard] = useState<{ name: string; pending: boolean } | null>(
-    initial?.view.card ? { name: initial.view.card, pending: true } : null,
+   *  has been gone to, once its level is shown and the card is in it. `implied`: no link names it,
+   *  it is where the panels are (`impliedCard`), so it is gone to without a word when it can be,
+   *  and never kept or written. */
+  const [linkedCard, setLinkedCard] = useState<{ name: string; pending: boolean; implied?: boolean } | null>(
+    initial.view.card ? { name: initial.view.card, pending: true } : null,
   );
-  const linkCard = (name: string | null) => setLinkedCard(name === null ? null : { name, pending: true });
-  const pathname = depth > 0 ? trail[depth - 1].pathname : job.root;
+  const linkCard = useCallback((name: string | null) => setLinkedCard(name === null ? null : { name, pending: true }), []);
+  /** The card a link names, which the URL and the history entry keep. */
+  const namedCard = linkedCard && !linkedCard.implied ? linkedCard.name : null;
+  const pathname = levelPathname(job.root, trail, depth);
   useLivePolling(job.id);
   // The root is always watched: it says whether the job is still live, whatever level is shown.
   useOverviewSnapshot(job.id, job.root);
   const loaded = useLevel(job.id, pathname);
   const level = loaded.steps;
   const result = loaded.result;
-  const [, startTransition] = useTransition();
+  const [changingLevel, startTransition] = useTransition();
 
   // The returned value's table is indexed with the steps, so the right pane can show it too.
   const steps = useMemo(
@@ -423,21 +373,21 @@ function JobView({
   const [jumpGlow, setJumpGlow] = useState<{ id: string; seq: number } | null>(null);
   /** The slice: the value picked for each dim sliced on, shared by every card and pane, and kept
    *  across levels, since a dim's name means the same thing in each. */
-  const [slice, setSlice] = useState<Params>(initial?.view.slice ?? {});
+  const [slice, setSlice] = useState<Params>(initial.view.slice);
   /** Each card's table state: a store, read by each card for its own. */
   const [cardTables] = useState(
     () => new Store<ReadonlyMap<string, CardTableState>>(new Map()),
   );
   /** The `InvocationPanel` renderer chosen to show the level in place of its trace, or null for
    *  the trace. */
-  const [chosenPageView, setPageView] = useState<string | null>(initial?.view.pageView ?? null);
+  const [chosenPageView, setPageView] = useState<string | null>(initial.view.pageView);
   /** The chosen renderer while the registry still has it: rebuilt project renderers may not. */
   const pageView = chosenRenderer(
     renderersFor(registry, InvocationPanel, loaded.workflowName),
     chosenPageView,
   );
   /** Whether the level is shown as a graph with one selected card instead of the trace list. */
-  const [flowchartMode, setFlowchartMode] = useState(initial?.view.flowchartMode ?? false);
+  const [flowchartMode, setFlowchartMode] = useState(initial.view.flowchartMode);
   /** The level's own invocation as the one spawn a panel renderer of it is given. */
   const levelSpawn = useMemo<Spawn>(
     () => ({
@@ -492,6 +442,17 @@ function JobView({
   /** A card to scroll to once the level it lives in has rendered. */
   const pendingJumpRef = useRef<string | null>(null);
   const holdCard = useScrollAnchor(scrollRef, cardsRef);
+  /** Jump the trace to a card, and hold the card there while the cards around it change height
+   *  (`lib/scrollAnchor.ts`): a level just shown is jumped in before its cards' tables load, when
+   *  a card near its end cannot be scrolled to the top yet, and the cards on screen then grow. */
+  const jumpTo = useCallback(
+    (card: HTMLElement) => {
+      if (!scrollRef.current) return;
+      scrollToCard(scrollRef.current, card);
+      holdCard(card, JUMP_MARGIN);
+    },
+    [holdCard],
+  );
   /** The step names from the root workflow down to the level's: the start of its nodes' addresses. */
   const levelPath = useMemo(
     () => trail.slice(0, depth).map((ref) => ref.label.split("[")[0]!),
@@ -521,9 +482,28 @@ function JobView({
     slice,
     catalog,
     center,
-    initial ? { columns: initial.view.columns, check: initial.check } : undefined,
+    { columns: initial.view.columns, check: initial.check },
   );
+  // Adjust the panel state in the render that accepts the level, before it can write history.
+  // React discards these updates if the render is abandoned, so a canceled move closes nothing.
+  const [panelsAt, setPanelsAt] = useState(pathname);
+  if (panelsAt !== pathname) {
+    setPanelsAt(pathname);
+    if (levelSource === "reader") panes.leaveLevel();
+  }
   const traceSelected = useMemo(() => panes.selectedBelowOf(TRACE), [panes.selectedBelowOf]);
+  // Before the panel keys: its Escape listener must run before theirs (`panelFindMode.ts`).
+  usePanelFindMode(panes);
+  usePanelKeys(panes.reopenable);
+  /** A link's center at a level below the root, until the levels on the way load and say which
+   *  invocation it is. `implied` waits for the link's panels to be checked, then uses the workflow
+   *  the remaining panels are in (`impliedWorkflow`). */
+  const [pendingCenter, setPendingCenter] = useState<UrlWorkflow | "implied" | null>(
+    initial.implied ? "implied" : initial.pending,
+  );
+  /** The view has still to go to the card its panels are at (`impliedCard`): once as it opens,
+   *  when what it opens from names no card. */
+  const impliedCardDue = useRef(initial.view.card === null);
   const levelState = useMemo<LevelState>(
     () => ({
       slice,
@@ -553,6 +533,18 @@ function JobView({
     [panes.follow],
   );
   const openExperimentReadme = () => openFrom(pageTarget(VIEWS.experimentReadme), RAIL);
+  // Apply explicit requests to the mounted view so existing panels stay open.
+  useEffect(() => {
+    if (request === null || !navigation.consumeRequest(target, request)) return;
+    const { state } = parseUrlState(request.fragment);
+    if (state.workflow !== null) {
+      impliedCardDue.current = false;
+      linkCard(state.card);
+      setPendingCenter(state.workflow);
+    }
+    for (const panel of state.panels)
+      panes.follow({ rel: panel.stored.rel, params: panel.stored.own }, TRACE, { pin: true });
+  }, [navigation, target, request, linkCard, panes.follow]);
   const entityOpener = useMemo<EntityOpener>(
     () => ({
       originId: TRACE,
@@ -682,7 +674,7 @@ function JobView({
       : id === RETURN_CARD ? cardsRef.current?.querySelector<HTMLElement>("[data-return-card]")
       : cardRefs.current.get(id);
     if (!card || !scrollRef.current) return;
-    scrollToCard(scrollRef.current, card);
+    jumpTo(card);
     pendingJumpRef.current = null;
     // `jumpGlow` changes with each jump, even to the card already selected.
   }, [flowchartMode, level, selectedId, jumpGlow]);
@@ -702,16 +694,16 @@ function JobView({
     };
   }, [pathname, flowchartMode, viewport]);
 
-  /** Show another invocation's DAG (in the trace, unless `view` says otherwise); the current one
-   *  stays up while the new one loads. */
+  /** Show another invocation's DAG. The current level stays up while the next loads. Reader
+   *  moves close browsing panels when the level renders; links keep the panels they opened. */
   const showLevel = (
     nextTrail: readonly LevelRef[],
     nextDepth: number,
     view: { pageView: string | null; flowchartMode?: boolean; card?: string | null } = { pageView: null },
+    levelSource: "reader" | "link" = "reader",
   ) => {
     startTransition(() => {
-      setTrail(nextTrail);
-      setDepth(nextDepth);
+      setLevel({ trail: nextTrail, depth: nextDepth, levelSource });
       linkCard(view.card ?? null);
       setPageView(view.pageView);
       if (view.flowchartMode !== undefined) setFlowchartMode(view.flowchartMode);
@@ -731,36 +723,61 @@ function JobView({
   // A link's center below the root is shown once the levels on the way say which invocation it is.
   useEffect(() => {
     if (pendingCenter === null) return;
-    const steps = pendingCenter.address.location?.root === "step" ? pendingCenter.address.location.steps : [];
-    const place = levelAt(steps, pendingCenter.keys, catalog);
+    if (pendingCenter === "implied") {
+      if (panes.checking) return;
+      if (isImpliedWorkflow(center, panes.firstStep)) {
+        setPendingCenter(null);
+        return;
+      }
+    }
+    const workflow = pendingCenter === "implied" ? impliedWorkflow(panes.firstStep) : pendingCenter;
+    const steps = workflow.address.location?.root === "step" ? workflow.address.location.steps : [];
+    const place = levelAt(steps, workflow.keys, catalog);
     if (place.status === "loading") return;
     if (place.status === "problem") {
       setPendingCenter(null);
-      showLinkProblem(formatAddress(pendingCenter.address, pendingCenter.keys), place.problem);
+      // A workflow the link did not name stays unsaid: the panel it was read from says what is
+      // wrong with where it is.
+      if (pendingCenter !== "implied") showLinkProblem(formatAddress(workflow.address, workflow.keys), place.problem);
       return;
     }
     const nextTrail = levelTrail(job.root, place.pathname);
     // In one transition with the level, so the URL is next written with the level shown.
     startTransition(() => {
       setPendingCenter(null);
-      showLevel(nextTrail, nextTrail.length, { ...centerView(pendingCenter.address.view), card: linkedCard?.name ?? null });
+      showLevel(nextTrail, nextTrail.length, { ...centerView(workflow.address.view), card: namedCard }, "link");
     });
     // `showLevel` is the latest render's; what it sets does not depend on which.
-  }, [pendingCenter, catalog, job.root]);
+  }, [pendingCenter, catalog, job.root, panes.checking, panes.firstStep, center]);
+
+  // A view opening from a link or an entry that names no card goes to the one its panels are at,
+  // when the level it opens at has it: once, after the link's panels have been checked.
+  useEffect(() => {
+    if (!impliedCardDue.current || pendingCenter !== null || panes.checking) return;
+    impliedCardDue.current = false;
+    const name = impliedCard(panes.firstStep, center);
+    if (name !== null) setLinkedCard({ name, pending: true, implied: true });
+  }, [pendingCenter, panes.checking, panes.firstStep, center]);
 
   // A linked card is scrolled to (the trace) or selected (the flowchart) once its level is shown and
   // the card is in it: a step still to appear in a running level is waited for.
   useEffect(() => {
     if (!linkedCard?.pending || pendingCenter !== null) return;
-    const { name } = linkedCard;
-    if (pageView !== null) {
+    const { name, implied } = linkedCard;
+    /** Gone to: a card a link names is kept (for the URL), one the panels imply is not. */
+    const went = () => setLinkedCard(implied ? null : { name, pending: false });
+    /** Not there to go to: a link naming it is told why. */
+    const drop = (problem: string) => {
       setLinkedCard(null);
-      showLinkProblems([`card=${name}: the level is shown by ${pageView}, which has no cards`]);
+      if (!implied) showLinkProblems([`card=${name}: ${problem}`]);
+    };
+    if (pageView !== null) {
+      drop(`the level is shown by ${pageView}, which has no cards`);
       return;
     }
     if (name === RETURN_CARD && !flowchartMode) {
       // The trace always has the return card, whatever it holds yet.
-      setLinkedCard({ name, pending: false });
+      went();
       pendingJumpRef.current = RETURN_CARD;
       setJumpGlow((current) => ({ id: RETURN_CARD, seq: (current?.seq ?? 0) + 1 }));
       return;
@@ -771,13 +788,12 @@ function JobView({
       : level.find((step) => step.name === name)?.id;
     if (id === undefined) {
       if (loaded.live) return;
-      setLinkedCard(null);
-      showLinkProblems([name === RETURN_CARD
-        ? `card=${name}: this level returned nothing to select in the flowchart`
-        : `card=${name}: this level has no step ${name}`]);
+      drop(name === RETURN_CARD
+        ? "this level returned nothing to select in the flowchart"
+        : `this level has no step ${name}`);
       return;
     }
-    setLinkedCard({ name, pending: false });
+    went();
     setSelectedId(id);
     if (!flowchartMode) {
       pendingJumpRef.current = id;
@@ -787,46 +803,46 @@ function JobView({
 
   // What in the link did not read, once.
   useEffect(() => {
-    if (initial && initial.problems.length > 0) showLinkProblems(initial.problems);
+    if (initial.problems.length > 0) showLinkProblems(initial.problems);
   }, [initial]);
 
   // The URL and the history entry follow what the page shows (`lib/urlWriter.ts`).
   const viewState = useMemo<ViewState>(
     () => ({
-      columns: panes.columns, slice, trail, depth, pageView: chosenPageView, flowchartMode, card: linkedCard?.name ?? null,
+      columns: panes.columns, slice, trail, depth, pageView: chosenPageView, flowchartMode, card: namedCard,
     }),
-    [panes.columns, slice, trail, depth, chosenPageView, flowchartMode, linkedCard?.name],
+    [panes.columns, slice, trail, depth, chosenPageView, flowchartMode, namedCard],
   );
-  const urlHash = useMemo(() => {
-    const atRoot = center.address.view === VIEWS.trace && levelPath.length === 0;
-    return formatUrlState({
+  const urlHash = useMemo(
+    () => formatUrlState({
       job: job.id,
-      workflow: atRoot ? null : { address: center.address, keys: center.keys },
+      // Left out when a link without it would show the same: the workflow the panels are in.
+      workflow: isImpliedWorkflow(center, panes.firstStep) ? null : { address: center.address, keys: center.keys },
       slice: viewState.slice,
       card: viewState.card,
       ...urlPanelsOf(viewState.columns),
-    });
-  }, [job.id, center, levelPath, viewState]);
-  const snapshot = useMemo(() => snapshotState(job.id, viewState), [job.id, viewState]);
+    }),
+    [job.id, center, panes.firstStep, viewState],
+  );
   // Nothing is written while a link is still being worked out (its level found, its panels
   // checked): the entry keeps the link, so a reload or another opening of it works it out again.
-  const linkPending = pendingCenter !== null || panes.checking;
-  useEffect(() => {
-    if (!linkPending) urlWriter.show(job.id, urlHash, snapshot);
-  }, [urlWriter, job.id, urlHash, snapshot, linkPending]);
-
+  const linkPending = changingLevel || pendingCenter !== null || panes.checking;
+  useLayoutEffect(() => {
+    if (request === null) navigation.report(target, viewState, linkPending, urlHash, pathname);
+  }, [navigation, target, viewState, linkPending, urlHash, pathname, request]);
 
   /** Show the level of the workflow invocation at `target` in the trace: the breadcrumbs kept when
-   *  it is among them (so the levels below it stay), else the levels down to it. */
-  const openPathname = (target: string) => {
+   *  it is among them (so the levels below it stay), else the levels down to it. `card`, a step's
+   *  name, is gone to once the level is shown. */
+  const openPathname = (target: string, card?: string) => {
     const next = levelTrail(job.root, target);
     const kept = next.every((ref, index) => trail[index]?.pathname === ref.pathname);
-    showLevel(kept ? trail : next, next.length);
+    showLevel(kept ? trail : next, next.length, { pageView: null, card: card ?? null });
   };
 
   const jumpToCard = (id: string) => {
     const card = cardRefs.current.get(id);
-    if (card && scrollRef.current) scrollToCard(scrollRef.current, card);
+    if (card) jumpTo(card);
   };
 
   /** Select a step of this level (arguments only ever name steps of the same invocation). */
@@ -899,9 +915,6 @@ function JobView({
               geometry={geometry}
               viewport={viewport}
               onShowLevel={(nextDepth) => showLevel(trail, nextDepth)}
-              onClearBelow={(nextDepth) =>
-                showLevel(trail.slice(0, nextDepth), nextDepth)
-              }
               onHover={setMinimapHoveredId}
               onOpenFlowchart={() => {
                 setPageView(null);
@@ -928,6 +941,7 @@ function JobView({
                 <RunReplay jobId={job.id} />
               </Suspense>
             )}
+            <ViewerSettings />
           </aside>
         )}
         <div className={styles.workspaceScroll}>
@@ -947,9 +961,6 @@ function JobView({
                     trail={trail}
                     depth={depth}
                     onShowLevel={(nextDepth) => showLevel(trail, nextDepth)}
-                    onClearBelow={(nextDepth) =>
-                      showLevel(trail.slice(0, nextDepth), nextDepth)
-                    }
                   />
                   <div className={styles.flowchartToggleRow}>
                     <span>flowchart</span>
@@ -969,6 +980,7 @@ function JobView({
                       if (renderer !== null) setFlowchartMode(false);
                     }}
                   />
+                  <ViewerSettings />
                 </div>
                 <SliceDims steps={level} className={styles.flowchartSlice} />
                 <PanelGroup direction="vertical" className={styles.flowchartSplit}>

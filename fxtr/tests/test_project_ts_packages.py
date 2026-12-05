@@ -66,7 +66,8 @@ def test_a_staged_manifest_drops_workspace_and_development_dependencies() -> Non
 
 def test_registry_dependencies_are_the_ones_a_project_must_install(staged: Path) -> None:
     assert registry_dependencies(staged) == {
-        "fxtr-view-shell-util": {"@ipld/dag-cbor": "^9.2.1", "multiformats": "^13.3.1"}
+        "fxtr-view-behaviors": {"shiki": "4.6.0", "temml": "0.14.0"},
+        "fxtr-view-shell-util": {"@ipld/dag-cbor": "^9.2.1", "multiformats": "^13.3.1"},
     }
 
 

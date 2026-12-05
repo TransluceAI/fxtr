@@ -253,12 +253,14 @@ class Terminal:
 
 
 class CreateAnswers:
-    """What ``HttpHubClient.create_project`` answers on each call, and the tokens it was given."""
+    """What ``HttpHubClient.create_project`` answers on each call, and what it was given."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: Exception | str) -> None:
         self.answers = list(answers)
         self.tokens: list[str | None] = []
         self.another: list[bool] = []
+        self.repositories: list[str] = []
+        self.credentials: list[tuple[str, str] | None] = []
         answering = self
 
         async def create_project(
@@ -268,9 +270,12 @@ class CreateAnswers:
             project_path: str,
             *,
             another: bool = False,
+            credential: tuple[str, str] | None = None,
         ) -> str:
             answering.tokens.append(self.token)
             answering.another.append(another)
+            answering.repositories.append(repository)
+            answering.credentials.append(credential)
             answer = answering.answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
@@ -329,7 +334,7 @@ EXISTS = HubRequestError(
     409,
     "project_exists",
     "This directory of the repository already has a hub project",
-    {"projects": [{"id": OTHER_ID, "name": "Lab"}]},
+    {"projects": [{"id": OTHER_ID, "name": "Lab"}], "others": 0},
 )
 
 
@@ -484,3 +489,195 @@ async def test_waiting_for_the_app_outlasts_a_hub_that_does_not_answer(
 
     assert status == cli.EXIT_OK, err
     assert out.count("Still waiting") == 1
+
+
+GITHUB_NOT_CONFIGURED = HubRequestError(
+    503, "github_not_configured", "This hub has no GitHub App configured"
+)
+
+
+def use_https_remote(checkout: Path, url: str = "https://github.com/acme/lab.git") -> None:
+    subprocess.run(["git", "remote", "set-url", "origin", url], cwd=checkout, check=True)
+
+
+async def test_a_hub_without_github_makes_a_git_project_of_a_github_url(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_https_remote(checkout)
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch, GITHUB_NOT_CONFIGURED, PROJECT_ID)
+
+    status, out, err = await fxtr(checkout, capsys, "add", "hub", "https://hub.test", "--create")
+
+    assert status == cli.EXIT_OK, err
+    assert created.repositories == ["acme/lab", "https://github.com/acme/lab.git"]
+    assert "This hub has no GitHub App" in out
+    assert load_remotes(checkout).by_name["hub"].settings["project"] == PROJECT_ID
+
+
+async def test_git_makes_a_git_project_of_a_github_url_on_any_hub(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch, PROJECT_ID)
+
+    status, _, err = await fxtr(
+        checkout,
+        capsys,
+        "add",
+        "hub",
+        "https://hub.test",
+        "--create",
+        "--git",
+        "--repository",
+        "https://github.com/acme/lab.git",
+    )
+
+    assert status == cli.EXIT_OK, err
+    assert created.repositories == ["https://github.com/acme/lab.git"]
+
+
+async def test_git_passes_an_internal_http_clone_url_to_the_hub(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the hub reads a plain HTTP server is the hub's rule: its operator can name
+    internal git servers."""
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch, PROJECT_ID)
+
+    status, _, err = await fxtr(
+        checkout,
+        capsys,
+        "add",
+        "hub",
+        "https://hub.test",
+        "--create",
+        "--git",
+        "--repository",
+        "http://reader:secret@git.internal:3000/team.git",
+    )
+
+    assert status == cli.EXIT_OK, err
+    assert created.repositories == ["http://git.internal:3000/team.git"]
+
+
+async def test_git_needs_an_https_clone_url(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch)
+
+    status, _, err = await fxtr(
+        checkout, capsys, "add", "hub", "https://hub.test", "--create", "--git"
+    )
+
+    assert status == cli.EXIT_REFUSED
+    assert "HTTPS clone URL" in err and "--repository" in err
+    assert created.repositories == []
+
+
+async def test_a_hub_without_github_asks_for_the_https_url_of_an_ssh_remote(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch, GITHUB_NOT_CONFIGURED)
+
+    status, _, err = await fxtr(checkout, capsys, "add", "hub", "https://hub.test", "--create")
+
+    assert status == cli.EXIT_REFUSED
+    assert "no GitHub App" in err and "--repository" in err
+    assert created.repositories == ["acme/lab"]
+    assert load_remotes(checkout).by_name == {}
+
+
+async def test_choosing_an_existing_project_says_the_token_was_not_saved(
+    checkout: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Callable[[bytes], None],
+) -> None:
+    use_https_remote(checkout, "https://git.example/acme/lab.git")
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "reader:read-token")
+    created = CreateAnswers(monkeypatch, EXISTS)
+    answers(b"\n")
+
+    status, out, err = await fxtr(
+        checkout, capsys, "add", "hub", "https://hub.test", "--create", "--read-token-stdin"
+    )
+
+    assert status == cli.EXIT_OK, err
+    assert created.credentials == [("reader", "read-token")]
+    assert "The read token you entered was not saved" in out
+    assert f"https://hub.test/projects/{OTHER_ID}/sharing" in out
+    assert "read-token" not in out + err
+
+
+async def test_the_existing_projects_count_the_ones_the_caller_cannot_see(
+    checkout: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Callable[[bytes], None],
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    hidden = HubRequestError(
+        409,
+        "project_exists",
+        "This directory of the repository already has a hub project",
+        {"projects": [{"id": OTHER_ID, "name": "Lab"}], "others": 2},
+    )
+    CreateAnswers(monkeypatch, hidden)
+    answers(b"1\n")
+
+    status, _, err = await fxtr(checkout, capsys, "add", "hub", "https://hub.test", "--create")
+
+    assert status == cli.EXIT_OK, err
+    assert "  2 other projects you can't see also use this directory" in err
+    assert load_remotes(checkout).by_name["hub"].settings["project"] == OTHER_ID
+
+
+ONLY_HIDDEN = HubRequestError(
+    409,
+    "project_exists",
+    "This directory of the repository already has a hub project",
+    {"projects": [], "others": 1},
+)
+
+
+@pytest.mark.parametrize(("typed", "made"), [(b"another\n", True), (b"\n", False)])
+async def test_with_only_hidden_projects_the_choice_is_another_or_stop(
+    checkout: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Callable[[bytes], None],
+    typed: bytes,
+    made: bool,
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    created = CreateAnswers(monkeypatch, ONLY_HIDDEN, PROJECT_ID)
+    answers(typed)
+
+    status, _, err = await fxtr(checkout, capsys, "add", "hub", "https://hub.test", "--create")
+
+    assert "  1 other project you can't see also uses this directory" in err
+    assert "Use which one" not in err
+    if made:
+        assert status == cli.EXIT_OK, err
+        assert created.another == [False, True]
+        assert load_remotes(checkout).by_name["hub"].settings["project"] == PROJECT_ID
+    else:
+        assert status == cli.EXIT_REFUSED
+        assert created.another == [False]
+        assert load_remotes(checkout).by_name == {}
+
+
+async def test_a_script_with_only_hidden_projects_is_told_to_pass_another(
+    checkout: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FXTR_HUB_TOKEN", "t")
+    CreateAnswers(monkeypatch, ONLY_HIDDEN)
+
+    status, _, err = await fxtr(checkout, capsys, "add", "hub", "https://hub.test", "--create")
+
+    assert status == cli.EXIT_REFUSED
+    assert "Pass --another to make another project" in err and "--project-id" not in err

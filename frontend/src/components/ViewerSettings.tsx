@@ -1,54 +1,32 @@
-import * as Popover from '@radix-ui/react-popover'
-import { Settings } from 'lucide-react'
-import { useRef } from 'react'
+import { Info } from 'lucide-react'
 import { viewerConfig } from '../config'
+import { AutoAdvanceToggle } from './AutoAdvanceToggle'
 import { ThemeToggle } from './ThemeToggle'
 import styles from './ViewerSettings.module.css'
 
-/** Viewer preferences, an optional notice, and a configured details action. */
+/**
+ * The foot of the rail. It shows the configured notice and details action, if they are set, then
+ * the auto-advance row and the theme row. A hub sets the notice and the action for the job that it
+ * frames (`hosted.ts`), and gives no events, so it has no auto-advance row. A local viewer sets no
+ * notice or action.
+ */
 export function ViewerSettings() {
-  const { notice, detailsAction } = viewerConfig()
-  // The details action hands the keyboard to the page that frames the viewer (a hub's details
-  // dialog). Closing the menu normally returns focus to its trigger, which would take the
-  // keyboard back into the frame; after the details action, the menu leaves focus alone.
-  const handedOff = useRef(false)
+  const { notice, detailsAction, eventsUrl } = viewerConfig()
   return (
-    <Popover.Root>
-      <Popover.Trigger asChild>
-        <button className={styles.trigger} aria-label="Viewer settings" title="Settings">
-          <Settings size={16} />
+    <div className={styles.foot}>
+      {notice && (
+        <p className={styles.notice} role="note" title={notice.detail}>
+          {notice.text}
+        </p>
+      )}
+      {detailsAction && (
+        <button className={styles.details} onClick={detailsAction.run}>
+          <Info size={12} />
+          <span>{detailsAction.label}</span>
         </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content
-          className={`popover ${styles.menu}`}
-          side="top"
-          align="start"
-          sideOffset={8}
-          onCloseAutoFocus={(event) => {
-            if (!handedOff.current) return
-            handedOff.current = false
-            event.preventDefault()
-          }}
-        >
-          <h2 className={styles.heading}>Settings</h2>
-          <ThemeToggle />
-          {notice && <div className={styles.notice} role="note">{notice}</div>}
-          {detailsAction && (
-            <Popover.Close asChild>
-              <button
-                className={styles.details}
-                onClick={() => {
-                  handedOff.current = true
-                  detailsAction.run()
-                }}
-              >
-                {detailsAction.label}
-              </button>
-            </Popover.Close>
-          )}
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
+      )}
+      {eventsUrl !== null && <AutoAdvanceToggle />}
+      <ThemeToggle />
+    </div>
   )
 }

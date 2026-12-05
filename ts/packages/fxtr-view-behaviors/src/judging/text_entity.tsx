@@ -1,13 +1,17 @@
 // A `TextEntity` (a rubric, a judge's instructions) as text to read: its markdown headings, rules,
 // bold, italics and code set as such, and the lines of a paragraph wrapped by hand joined, so it
 // reflows to the pane's width. A line that starts a line of its own in markdown (a list item, a
-// quote, an indented line, a line after a hard break) keeps its line break, and so does every line
-// of a fenced code block. Everything else stays as written.
+// quote, an indented line, a line after a hard break) keeps its line break. A fenced code block is
+// set as code. A text that is all JSON, such as a model's JSON answer, is set as indented JSON.
+// Everything else stays as written.
 
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { unwrap, useEntity, type EntityID, type EntityPanelProps } from "fxtr-view";
+import { formatJsonToRead, parseJsonObjectOrList } from "fxtr-view-kit/json_text";
 import shared from "../behaviors.module.css";
 import { countLabel } from "../entities";
+import { languageOfFence, type Language } from "../highlight";
+import { CodeLines } from "../messages";
 import styles from "./judging.module.css";
 import type { TextEntityData } from "./types";
 
@@ -54,16 +58,45 @@ export function joinHardWrappedLines(lines: readonly string[]): string[] {
   return joined;
 }
 
-/** Text as blocks to read: headings, rules, and the runs of lines between them. */
+/** Text as blocks to read: headings, rules, fenced code, and the runs of lines between them. A
+ *  text that is all JSON (`parseJsonObjectOrList`) is one block of indented JSON (`formatJsonToRead`). JSON,
+ *  and a fenced block whose info string names a language, are highlighted (`CodeLines`). A code block scrolls
+ *  inside a box of fixed height. */
 export function TextBody({ text }: { text: string }) {
+  const json = useMemo(() => parseJsonObjectOrList(text), [text]);
+  if (json !== undefined) {
+    return <div className={styles["text"]}><pre className={styles["code"]}><CodeLines text={formatJsonToRead(json)} language="json" /></pre></div>;
+  }
   const blocks: ReactNode[] = [];
   let run: string[] = [];
+  // The lines of the fenced code block being read, or null outside one, and the language its info
+  // string names (```` ```python ````).
+  let code: string[] | null = null;
+  let language: Language | null = null;
   const flush = () => {
     const body = joinHardWrappedLines(run).join("\n").replace(/^\n+|\n+$/g, "");
     if (body !== "") blocks.push(<p key={blocks.length}>{inline(body)}</p>);
     run = [];
   };
+  const flushCode = (lines: string[]) => blocks.push(
+    <pre className={styles["code"]} key={blocks.length}><CodeLines text={lines.join("\n")} language={language} /></pre>,
+  );
   for (const line of text.split("\n")) {
+    if (FENCE.test(line)) {
+      if (code === null) {
+        flush();
+        code = [];
+        language = languageOfFence(line.replace(/^\s*```/, ""));
+      } else {
+        flushCode(code);
+        code = null;
+      }
+      continue;
+    }
+    if (code !== null) {
+      code.push(line);
+      continue;
+    }
     const heading = HEADING.exec(line);
     if (heading) {
       flush();
@@ -73,6 +106,8 @@ export function TextBody({ text }: { text: string }) {
       blocks.push(<hr key={blocks.length} />);
     } else run.push(line);
   }
+  // A fence that is never closed runs to the end of the text.
+  if (code !== null) flushCode(code);
   flush();
   return <div className={styles["text"]}>{blocks}</div>;
 }

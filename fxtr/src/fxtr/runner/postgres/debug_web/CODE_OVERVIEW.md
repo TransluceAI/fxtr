@@ -66,6 +66,11 @@ debug_web/
 ├── starred.py       the starred jobs, kept in .fxtr/starred.json in the project root
 ├── output.py        current output pages, bounded immutable-array cache, and global table queries
 ├── table_values.py  table display/search text and ordering, verified against shared browser fixtures
+├── job_inspector.py reads of a project's jobs by step path and keys, and viewer links to them
+│                    (JobInspector), for the `fxtr jobs` and `fxtr entities` read commands; see
+│                    "Reading jobs: the job inspector"
+├── viewer_links.py  viewer addresses and URL fragments written from Python; checked against
+│                    shared fixtures
 ├── app.py           the Starlette app: under /api the GraphQL mount (HTTP only) and the /entity,
 │                    /entities, /previews, /views (and /views/status), /events (a WebSocket),
 │                    /launches, /source, /file, /experiment_readme, /info, /job_commits, and
@@ -162,7 +167,8 @@ walk of `spawns`) that the job ran itself and that it took from the cache (`job_
 result's producer is its job attempt's job); a job outside the scope has no nodes there.
 
 The local app alone serves the next three routes; the reader app has none of them.
-`GET /api/job_commits` is the picker's commit view: the newest `JOB_COMMITS_LIMIT` jobs with the
+`GET /api/job_commits` is the picker's commit view (`browse.job_commits`, which a hub also calls
+over its copy of the project's repository): the newest `JOB_COMMITS_LIMIT` jobs with the
 code each launched at (`browse.job_launches`: its first job attempt's `CodeVersion`, the ones
 already loaded kept in memory, since a code version never changes), placed on the commits of the
 git repository enclosing the project by `git_history.read_history`, whose module docstring has
@@ -322,7 +328,10 @@ and its page reconnects and catches up. The lifespan's `follow_views` task feeds
 watcher's states.
 
 A launcher announces a job with `POST /api/launches`, JSON `{"jobId": ...}`
-(`fxtr.project.viewer.announce_job`). `launch_event` reads the job's metadata through
+(`fxtr.project.viewer.announce_job`). The job inspector's `open_in_viewer` (`fxtr jobs open`)
+sends the same request
+with a `"fragment"`, a viewer URL's fragment naming panels of the job, which the `job` event
+carries; the pages open those panels beside their own. `launch_event` reads the job's metadata through
 `ledger.get_job` and counts its job attempts in one snapshot. The route publishes a
 `job` event, and answers `{"listeners": n}`, the number of open pages it reached, which is how the
 launcher decides whether to open a tab of its own. It writes nothing; the pages decide whether to
@@ -363,6 +372,11 @@ the project root, schema, opaque database-target fingerprint
 `fxtr view` and launches tell this project's viewer from another's.
 
 ## Entities and arrays: raw CBOR
+
+The routes below serve DAG-CBOR, which the browser decodes. `ArrayRow.valueJson` is a row's
+value in DAG-JSON form instead (`fxtr.core.codec.to_dag_json`: an entity reference is
+`{"/": cid}`), decoded only when a query asks for it. The job inspector reads values in that
+form.
 
 `outputPage(source, offset, first, filters, sort, last)` serves current completed output, defaulting to
 25 rows. Its source names an array CID or a run node, and an optional selection: exact keys of any
@@ -441,6 +455,60 @@ to a value→JSON encoding:
   always the total, so a preview can say "N of M rows". The whole array entity is loaded either way;
   `limit` only bounds the payload.
 
+## Reading jobs: the job inspector
+
+`job_inspector.py` reads the project's jobs and makes viewer links that cite what it read
+(`JobInspector`). `open_job_inspector` opens one over a local project's client. The read
+commands, `fxtr jobs steps|output|invocation|code|link|open` and `fxtr entities show`
+(`fxtr/project/cli.py`), each call one method and print its answer as JSON. People and coding
+agents run them. A `JobInspectorError` becomes the command's refusal. The fxtr skill tells an
+agent how to use them.
+
+The parts:
+
+- **Reads.** `JobInspector` runs GraphQL queries through this package's own schema and resolvers
+  (`build_schema`), over a `ViewerReader` of every job, so it shows what the viewer shows.
+  A caller names a step by its step path and an invocation by its keys; `JobInspector` walks the
+  levels from the root, entering each mapped workflow through `runPage`, to the step's
+  `StepNode`. Code and trace links carry the keys of the containing workflow invocations.
+  `read_step_output` at `/` pages the root workflow's returned array by its CID
+  and links its rows at `/.output`. A null output is a row value in the JSON response.
+- **Links.** `make_viewer_link` checks each panel against the job and writes its address with
+  `viewer_links.py`, a port of the frontend's `formatAddress` and `formatUrlState` that
+  `frontend/test/fixtures/viewer-links.json` keeps in step with it. The base URL is the running
+  viewer's (`find_viewer`). When no viewer runs, it is `default_viewer_url`: the URL the
+  project's viewer used last (`recorded_viewer`), or the default one, so the link opens once the
+  viewer starts there. The read commands then say on stderr that no viewer runs. A step panel's
+  view `params` reach a view only when the value at its field path is an entity reference.
+  `_value_at_field_path` reads the value through the references on the way, and refuses a path
+  that names a missing field. When the value is not an entity reference, the answer notes that
+  the viewer ignores the panel's view params. `read_entity` given a `job` returns the entity's
+  link too.
+- **Citations.** A panel's `address_in_entity` names a place in one entity: the panel's `cid`, or
+  the entity that a step panel's field path holds a reference to (`_cid_at`,
+  `_value_at_field_path`). Any other panel with an address is refused (`_NO_ENTITY`). `_cite`
+  reads the entity, chooses its citation format with `fxtr.project.citation_formats` (the
+  panel's `citation_format`, else by the entity's type), checks the address with the format's
+  `address_problem`, and places it with its `viewer_params`. An entity type that no format cites
+  has no addresses, and is refused. The formats come from `list_citation_formats`, which
+  `open_job_inspector` sets to `find_citation_formats` of the project's modules; the inspector
+  calls it the first time it needs a format, so a
+  project whose formats clash can still read its jobs. A link reads each cited entity once, and
+  converts it to the format's class once, however many panels cite it.
+- **Prompt text.** `read_entity(as_prompt_text=True)` writes an entity with the citation format
+  that cites its type, so the agent reads the labels the format's citations name, and returns
+  the format's `name` and its `entity_instructions` for the class. A type that no format cites
+  falls back to the `fxtr.entity_prompt_text` entry points (behaviors' `TextEntity`), with no
+  labels. `fxtr entities show --as-prompt-text` prints the instructions first.
+- **Size.** Every answer comes back whole. A read command prints it as one line of JSON, and a
+  caller sends a large one to a file or through `jq` itself.
+- **Workflow links.** `list_steps` links the workflow's trace with `w=`, which opens the trace in
+  the viewer's center (the main area beside the panels). A `p=` link to a trace does not open,
+  because the viewer shows a trace only in the center.
+- **Opening links.** `open_in_viewer` discovers the current viewer for this project. An absolute
+  link must name that same base. The inspector asks that viewer to show the linked workflow and
+  panels through `POST /api/launches`. It opens a new tab at the same address (`open_job`, with
+  the link's fragment) if there are no listeners and browser opening is enabled.
 ## Change detection: `invocationVersion`
 
 `invocationVersion(jobId, pathname)` (`versions.py`) is an opaque string that changes whenever
@@ -530,8 +598,18 @@ output, tests out of the fingerprint).
 `tests/test_debug_web_events.py` covers the hub (the current views state first, the socket that
 falls behind dropped), the origin and body checks, the socket for a project without a bundle and
 refused to another site's page, disconnects during a send, and launches announced to every open
-page, a resumed job as resumed (on Postgres). `tests/asgi_testing.py` drives the app's requests and
-sockets without a server.
+page, a resumed job as resumed (on Postgres), and a launch body carrying a fragment.
+`tests/asgi_testing.py` drives the app's requests and sockets without a server.
+
+The job inspector has three test files. `tests/test_debug_web_job_inspector.py` runs a job that
+maps a child workflow over models and a step over prompts, then checks the inspector, directly
+and through the read commands: steps listed and entered by step path and keys, output and
+invocations read as JSON, a long answer that comes back whole, links checked and spelled as the
+viewer spells them, a link made before the viewer runs, and citations checked against a
+stand-in citation format that cites an array's rows: chosen by type or by name, refused for a
+panel with no one entity, for a type no format cites, and for two formats of one type, and a
+failing format reported. `tests/test_debug_web_viewer_links.py` checks the address and URL
+spelling against the frontend's shared fixtures, and field paths. `tests/test_debug_web_scope.py` also serves a row's value as JSON within the scope.
 
 ## Not yet built
 

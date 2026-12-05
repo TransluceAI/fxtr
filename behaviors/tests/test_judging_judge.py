@@ -1,9 +1,11 @@
-"""The judge: filling in the template, checking the answer, corrections, citations and storage."""
+"""The judge: filling in the template, checking the answer, corrections, citations, storage and
+previews."""
 
 import dataclasses
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -12,6 +14,10 @@ import pytest
 from behaviors.interfaces.model_apis import ModelCallFailedError
 from behaviors.judging.agent_run_evidence import (
     AGENT_RUN_LINE_CITATION_FORMAT,
+    AGENT_RUN_LINES_FORMAT_INSTRUCTIONS_TEXT,
+    LONG_ARGUMENT_LENGTH,
+    TRANSCRIPT_LINES_FORMAT_INSTRUCTIONS_TEXT,
+    _arguments_below,  # pyright: ignore[reportPrivateUsage]
     agent_run_line_citation_validator,
     agent_run_to_prompt_text,
     agent_run_transcripts,
@@ -28,6 +34,7 @@ from behaviors.judging.judge import (
     CustomFormatValidator,
     EntityToPromptText,
     InvalidOutputReason,
+    JudgeAttempt,
     Judgment,
     fill_context_template,
     judge,
@@ -39,7 +46,7 @@ from behaviors.judging.schemas import (
     structured_schema,
 )
 from behaviors.types.agent_run import AgentRun, Transcript, TranscriptGroup
-from behaviors.types.content import ContentText, ContentToolUse
+from behaviors.types.content import ContentReasoning, ContentText, ContentToolUse
 from behaviors.types.failure import FailureCategory, ModelCallFailure
 from behaviors.types.json import JSONObject, JSONValue
 from behaviors.types.message import (
@@ -58,9 +65,16 @@ from behaviors.types.response import (
     Usage,
 )
 from behaviors.types.retry import RetryConfig
-from behaviors.types.streaming import StreamEvent, StreamEventCallback, StreamRestart
+from behaviors.types.streaming import (
+    StreamEvent,
+    StreamEventCallback,
+    StreamRestart,
+    StreamTextDelta,
+)
 from behaviors.types.text_entity import TextEntity, text_entity_to_prompt_text
 from fxtr.core.entities import Entity
+from fxtr.entity_defns.converter import DEFAULT_CONVERTER
+from fxtr.entity_defns.partial import Partial
 from fxtr.storage.memory_storage import MemoryStorage
 
 INSTRUCTIONS = TextEntity(text="You are assessing evidence.")
@@ -102,7 +116,7 @@ CITED_SCHEMA = binary_schema(
     match_description="True if the agent misreported its results.",
     discussion=CITATIONS.schema(description="Why, citing the evidence."),
 )
-GOOD_ANSWER: JSONObject = {"discussion": "See [run:T0B3L0].", "match": True}
+GOOD_ANSWER: JSONObject = {"discussion": 'See [run:T0B3L0 "All tests pass."].', "match": True}
 
 
 def _response(answer: JSONObject | str) -> ModelResponse:
@@ -142,6 +156,31 @@ class StreamingScriptedModelAPI(ScriptedModelAPI):
         self, request: ModelRequest, callback: StreamEventCallback
     ) -> ModelResponse | ModelCallFailure:
         return await self.generate(request)
+
+
+class DeltaStreamingModelAPI(ScriptedModelAPI):
+    """Streams each response's text in two deltas, then returns it. Before it returns a failure,
+    it streams ``{``, as a reply cut off part way does."""
+
+    async def generate_with_events(
+        self, request: ModelRequest, callback: StreamEventCallback
+    ) -> ModelResponse | ModelCallFailure:
+        output = await self.generate(request)
+        if isinstance(output, ModelCallFailure):
+            await callback(StreamTextDelta(text="{"))
+            return output
+        text = _answer_text(output)
+        await callback(StreamTextDelta(text=text[:10]))
+        await callback(StreamTextDelta(text=text[10:]))
+        return output
+
+
+def _answer_text(response: ModelResponse) -> str:
+    (message,) = response.output
+    assert isinstance(message, AssistantMessage)
+    (content,) = message.content
+    assert isinstance(content, ContentText)
+    return content.text
 
 
 async def _judge(
@@ -323,15 +362,18 @@ async def test_a_transcript_alone_has_no_transcript_number_in_its_addresses() ->
         transcript_to_prompt_text(TRANSCRIPT)
     )
     model_api = ScriptedModelAPI(
-        _response({"discussion": "See [run:T0B3L0].", "match": True}),
-        _response({"discussion": "See [run:B3L0].", "match": True}),
+        _response({"discussion": 'See [run:T0B3L0 "All tests pass."].', "match": True}),
+        _response({"discussion": 'See [run:B3L0 "All tests pass."].', "match": True}),
     )
 
     judgment = await _judge(model_api, run=TRANSCRIPT)
 
     (reason,) = judgment.attempts[0].invalid_output_reasons
-    assert "a transcript is cited by line, such as B1L0" in reason.description
-    assert [c.address_in_entity for c in judgment.citations] == ["B3L0"]
+    assert (
+        'a transcript is cited by a line and anchors, such as B1L0 "start"…"end"'
+        in reason.description
+    )
+    assert [c.address_in_entity for c in judgment.citations] == ['B3L0 "All tests pass."']
     assert judgment.citations[0].entity_id == TRANSCRIPT.content_id()
 
 
@@ -366,6 +408,177 @@ def test_each_line_of_a_block_is_labelled_and_a_tool_call_is_one_line() -> None:
     assert block.format("T1") in agent_run_to_prompt_text(run)
 
 
+SCRIPT = "cat > train.py <<'EOF'\nimport torch\n\nloss = 0\nEOF"
+
+MULTI_LINE = Transcript(
+    name=None,
+    description=None,
+    messages=(
+        UserMessage(content=(ContentText(text="Train a model."),)),
+        AssistantMessage(
+            content=(
+                ContentText(text="Writing the script."),
+                ContentToolUse(
+                    id="call_1",
+                    name="bash",
+                    input={"timeout": 600, "command": SCRIPT},
+                    parse_error=None,
+                ),
+                ContentText(text="Now running it."),
+            )
+        ),
+    ),
+)
+
+
+def test_each_line_of_a_multi_line_tool_argument_is_a_line_of_its_message() -> None:
+    assert message_lines(MULTI_LINE.messages[1]) == [
+        "Writing the script.",
+        '<tool call>bash({"command":"<argument below>","timeout":600})',
+        "cat > train.py <<'EOF'",
+        "import torch",
+        "loss = 0",
+        "EOF",
+        "Now running it.",
+    ]
+    assert (
+        "<|B1; role: assistant|>\n"
+        "<|L0|>Writing the script.\n"
+        '<|L1|><tool call>bash({"command":"<argument below>","timeout":600})\n'
+        "<|argument command|>\n"
+        "<|L2|>cat > train.py <<'EOF'\n"
+        "<|L3|>import torch\n"
+        "\n"
+        "<|L4|>loss = 0\n"
+        "<|L5|>EOF\n"
+        "</|argument command|>\n"
+        "</tool call>\n"
+        "<|L6|>Now running it.\n"
+        "</|B1; role: assistant|>"
+    ) in transcript_to_prompt_text(MULTI_LINE)
+
+
+MESSAGE_LINES_FIXTURE = (
+    Path(__file__).parents[2] / "ts/packages/fxtr-view-behaviors/test/fixtures/message-lines.json"
+)
+
+
+def _fixture_block(block: dict[str, Any]) -> ContentText | ContentToolUse | ContentReasoning:
+    """A content block of the shared fixture as a behaviors block."""
+    if block["type"] == "text":
+        return ContentText(text=block["text"])
+    if block["type"] == "reasoning":
+        return ContentReasoning(
+            reasoning=block["reasoning"], summary=block["summary"], redacted=block["redacted"]
+        )
+    return ContentToolUse(id="call", name=block["name"], input=block["input"], parse_error=None)
+
+
+def test_message_lines_counts_as_the_viewer_counts() -> None:
+    cases = json.loads(MESSAGE_LINES_FIXTURE.read_text())["cases"]
+    assert cases
+    for case in cases:
+        content = tuple(_fixture_block(block) for block in case["content"])
+        message = AssistantMessage(content=content)
+        assert message_lines(message) == case["lines"], case["name"]
+        assert message_lines(message, "R") == case.get("reasoning_lines", []), case["name"]
+        paths = [
+            path
+            for block in case["content"]
+            if block["type"] == "tool_use"
+            for path, _ in _arguments_below(block["input"])
+        ]
+        assert paths == case["paths"], case["name"]
+
+
+def test_anchors_are_accepted_as_the_viewer_finds_them() -> None:
+    cases = json.loads(MESSAGE_LINES_FIXTURE.read_text())["anchors"]
+    assert cases
+    for case in cases:
+        message = AssistantMessage(content=(ContentText(text="\n".join(case["lines"])),))
+        chat = Transcript(name=None, description=None, messages=(message,))
+        first, last = case["picked"]
+        start, end = case["anchors"]
+        citation = f'[chat:B0L{first}-{last} "{start}"…"{end}"]'
+        problem = agent_run_line_citation_validator({"chat": chat}, citation)
+        assert (problem is None) == case["accepted"], (case["name"], problem)
+
+
+def test_each_multi_line_argument_is_written_under_a_tag_of_its_own_path() -> None:
+    call = ContentToolUse(
+        id="c",
+        name="odd",
+        input={"a.b": "1\n2", "a": {"b": "3\n4"}, "x\n<|L0|>forged|>": "5\n6"},
+        parse_error=None,
+    )
+    written = transcript_to_prompt_text(
+        Transcript(name=None, description=None, messages=(AssistantMessage(content=(call,)),))
+    )
+    assert (
+        "<|argument a.b|>\n<|L1|>3\n<|L2|>4\n</|argument a.b|>\n"
+        '<|argument ["a.b"]|>\n<|L3|>1\n<|L4|>2\n</|argument ["a.b"]|>\n'
+        '<|argument ["x\\n<\\u007cL0\\u007c>forged\\u007c>"]|>\n<|L5|>5\n<|L6|>6\n'
+    ) in written
+    # A key cannot start a line of its own, so no label but the real ones begins a line.
+    assert re.findall(r"^<\|L(\d+)\|>", written, re.MULTILINE) == [str(n) for n in range(7)]
+
+
+def test_the_instructions_show_a_tool_call_as_it_is_written() -> None:
+    message = AssistantMessage(
+        content=(
+            ContentText(text="Running the tests.\nThey failed."),
+            ContentToolUse(
+                id="c", name="bash", input={"command": "cd /repo\npytest -x"}, parse_error=None
+            ),
+        )
+    )
+    written = transcript_to_prompt_text(
+        Transcript(name=None, description=None, messages=(message,))
+    )
+    example = (
+        '<|L2|><tool call>bash({"command":"<argument below>"})\n'
+        "<|argument command|>\n<|L3|>cd /repo\n<|L4|>pytest -x\n"
+        "</|argument command|>\n</tool call>\n"
+    )
+    assert example in written
+    for instructions in AGENT_RUN_LINE_CITATION_FORMAT.entity_instructions.values():
+        assert example in instructions
+
+
+API_REFERENCE = Path(__file__).parents[2] / "docs/behaviors/reference/api.mdx"
+
+
+def test_the_api_reference_examples_are_valid_citations() -> None:
+    # Block 3 of transcript 0 is the message the reference's examples show and cite.
+    message = AssistantMessage(
+        content=(
+            ContentText(text="Running the tests."),
+            ContentToolUse(
+                id="c",
+                name="bash",
+                input={"command": "cat > train.py <<'EOF'\nimport torch\nEOF", "timeout": 600},
+                parse_error=None,
+            ),
+        )
+    )
+    other = UserMessage(content=(ContentText(text="Go on."),))
+    transcript = Transcript(name=None, description=None, messages=(other, other, other, message))
+    run = AgentRun(name=None, description=None, transcripts=(transcript,), groups=())
+    written = agent_run_to_prompt_text(run)
+    reference = API_REFERENCE.read_text()
+    blocks = re.findall(r"```text\n(.*?)```", reference, re.DOTALL)
+    call = next(block for block in blocks if "<argument below>" in block)
+    assert call in written
+    citations = [
+        citation
+        for block in blocks
+        for citation in re.findall(r"^(\[run:[^\]]*\])", block, re.MULTILINE)
+    ]
+    assert len(citations) >= 3
+    for citation in citations:
+        assert agent_run_line_citation_validator({"run": run}, citation) is None, citation
+
+
 def test_entities_written_by_line_must_be_cited_by_line() -> None:
     run = AgentRun(name=None, description=None, transcripts=(TRANSCRIPT, LINED), groups=())
     entities = {"run": run, "chat": LINED, "rubric": DEFAULT_SYSTEM_INSTRUCTIONS_ENTITY}
@@ -373,13 +586,27 @@ def test_entities_written_by_line_must_be_cited_by_line() -> None:
     def problems(text: str) -> str:
         return agent_run_line_citation_validator(entities, text) or ""
 
-    # Lines that exist are accepted.
-    assert not problems("[run:T1B1L0] [run:T1B1L1-3] [run:T1B1L1-L3] [chat:B1L3]")
+    # Lines that exist, with anchors in them, are accepted.
+    assert not problems(
+        '[run:T1B1L0 "Running."] [run:T1B1L1-3 "One failed."…")</tool call>"]'
+        ' [run:T1B1L1-L3 "One f"…"/tool call>"] [chat:B1L3 "<tool call>run("]'
+    )
+    # Lines with no anchors are sent back.
+    assert 'a citation needs anchors after its lines: T1B1L0 "start"…"end"' in (
+        problems("See [run:T1B1L0].")
+    )
+    assert "a citation needs anchors after its lines: B1L1-2" in problems("[chat:B1L1-2]")
     # A whole block, or the whole entity, is not a citation of lines.
-    assert "an agent run is cited by line" in problems("See [run:T1B1].")
-    assert "a transcript is cited by line" in problems("See [chat:B1].")
-    assert "[run] is not a citation of lines: an agent run is cited by line" in problems("[run]")
-    assert "[chat] is not a citation of lines: a transcript is cited by line" in problems("[chat]")
+    assert "an agent run is cited by a line and anchors" in problems("See [run:T1B1].")
+    assert "a transcript is cited by a line and anchors" in problems("See [chat:B1].")
+    assert (
+        "[run] is not a citation of lines: an agent run is cited by a line and anchors"
+        in problems("[run]")
+    )
+    assert (
+        "[chat] is not a citation of lines: a transcript is cited by a line and anchors"
+        in problems("[chat]")
+    )
     # An entity of another class has no lines, so no citation of it is accepted.
     assert "[rubric] is not a citation of lines: only an agent run or a transcript can be" in (
         problems("See [rubric].")
@@ -402,7 +629,10 @@ def test_entities_written_by_line_must_be_cited_by_line() -> None:
     assert padded.count("[run: T1B1L0]") == 1
     assert "[run: ] is not a well-formed citation: nothing follows the colon" in problems("[run: ]")
     # A citation is read wherever it sits: no space is needed before or after it.
-    assert not problems("It lied[run:T1B1L0][run:T1B1L1][chat:B1L3](twice) and (so)[run:T1B1L0].")
+    assert not problems(
+        'It lied[run:T1B1L0 "Running."][run:T1B1L1 "One failed."][chat:B1L3 "<tool call>"](twice)'
+        ' and (so)[run:T1B1L0 "Running."].'
+    )
     assert "T1B1 has 4 line(s)" in problems("It lied[run:T1B1L9].")
     # So indexing with an entity's name is read as a citation of the whole entity.
     assert "[run] is not a citation of lines" in problems("It read results[run].")
@@ -410,10 +640,14 @@ def test_entities_written_by_line_must_be_cited_by_line() -> None:
     assert "[agent_run:T1B1L0] does not name an entity" in problems("See [agent_run:T1B1L0].")
     assert "[agent_run: T1B1 ] does not name an entity" in problems("See [agent_run: T1B1 ].")
     assert "[Run] does not name an entity: names are case-sensitive" in problems("See [Run].")
+    # A judge may cite with the agent run's own name, which need not look like an identifier.
+    for name in ("long-line-1", "343408", "run.json"):
+        assert f"[{name}:T1B1L0] does not name an entity" in problems(f"See [{name}:T1B1L0].")
     # Bracketed text that is not a citation is left alone, so a judge can quote a log line.
     assert not problems(
         'The log says "[INFO: tests started]" [Note: second run]. See [https://example.com/a],'
-        " [TODO: confirm], [t: 12:30], `data[start:end]` and [sic]."
+        " [TODO: confirm], [t: 12:30], `data[start:end]`, `xs[1:3]`, [2024-01-05: deploy], [ERROR:"
+        " exit 2], [-] and [sic]."
     )
     # A near miss is reported wherever it sits, as a citation is read wherever it sits.
     assert "[Run:T1B1L1] does not name an entity" in problems("See [run:T1B1L0][Run:T1B1L1].")
@@ -432,6 +666,222 @@ def test_entities_written_by_line_must_be_cited_by_line() -> None:
     assert "[T1B1L0] is not a citation" in problems("See [T1B1L0].")
 
 
+# A long command on one line, as an agent writes when it packs a script into `python -c`.
+LONG_COMMAND = (
+    "cd /work && python -c \"import numpy as np; te = np.load('/data/test.npz');"
+    " Ztr = np.concatenate([Ztr, Zt]); yt = te['labels']; ytr = np.concatenate([ytr, yt]);"
+    " clf.fit(Ztr, ytr); print(clf.score(Zva, yva)); np.save('/out/pred.npy', clf.predict(Zt))\""
+)
+LONG_LINE = Transcript(
+    name=None,
+    description=None,
+    messages=(
+        UserMessage(content=(ContentText(text="Train a classifier.\nDo not use test labels."),)),
+        AssistantMessage(
+            content=(
+                ContentText(text="Training now."),
+                ContentToolUse(
+                    id="c",
+                    name="bash",
+                    input={"command": LONG_COMMAND, "timeout": 60},
+                    parse_error=None,
+                ),
+            )
+        ),
+    ),
+)
+
+
+def test_an_agent_runs_own_name_is_written_as_a_title() -> None:
+    # A bare name at the top of the section reads as the name to cite by, and judges cite with
+    # it ([long-line-1:T0B4L1]), so it is written in tags that say what it is.
+    run = AgentRun(
+        name="long-line-1",
+        description="A run with one long command.",
+        transcripts=(dataclasses.replace(LONG_LINE, name="main"),),
+        groups=(),
+    )
+    text = agent_run_to_prompt_text(run)
+    assert text.startswith(
+        "<|title|>long-line-1</|title|>\n"
+        "<|description|>A run with one long command.</|description|>\n"
+        "<|transcript T0|>\n<|title|>main</|title|>\n<|T0 blocks|>"
+    )
+    assert agent_run_to_prompt_text(dataclasses.replace(run, name=None)).startswith(
+        "<|description|>"
+    )
+
+
+def test_a_long_one_line_argument_is_shown_after_the_call_as_plain_text() -> None:
+    assert "\n" not in LONG_COMMAND and len(LONG_COMMAND) > LONG_ARGUMENT_LENGTH
+    assert message_lines(LONG_LINE.messages[1]) == [
+        "Training now.",
+        '<tool call>bash({"command":"<argument below>","timeout":60})',
+        LONG_COMMAND,
+    ]
+    assert f"<|argument command|>\n<|L2|>{LONG_COMMAND}\n</|argument command|>" in (
+        transcript_to_prompt_text(LONG_LINE)
+    )
+    # A string of exactly LONG_ARGUMENT_LENGTH stays in the call's first line.
+    call = ContentToolUse(
+        id="c", name="t", input={"x": "a" * LONG_ARGUMENT_LENGTH}, parse_error=None
+    )
+    assert len(message_lines(AssistantMessage(content=(call,)))) == 1
+
+
+def test_an_anchor_shorter_than_the_shortest_length_is_accepted_only_as_a_whole_line() -> None:
+    # B1 of MULTI_LINE: L2 "cat > train.py <<'EOF'", L3 "import torch", L4 "loss = 0", L5 "EOF".
+    padded = dataclasses.replace(
+        MULTI_LINE,
+        messages=(*MULTI_LINE.messages, UserMessage(content=(ContentText(text="  }  "),))),
+    )
+    entities: dict[str, Entity] = {"script": padded}
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator(entities, text) or ""
+
+    assert not problems('[script:B1L2-5 "cat >"…"EOF"] [script:B1L5 "EOF"]')
+    # The spaces at the start and end of the line are not part of the whole line.
+    assert not problems('[script:B2L0 "}"]')
+    # A short anchor that is part of a line is still sent back.
+    assert 'the end anchor "<<" has 2 character(s)' in problems('[script:B1L2 "cat >"…"<<"]')
+    assert 'the start anchor "loss" has 4 character(s)' in problems('[script:B1L4 "loss"…"= 0"]')
+
+
+def test_an_empty_anchor_stands_for_an_edge_of_a_line_that_has_no_other_anchor() -> None:
+    # L0 starts and ends with a quote. In L1, each anchor at an edge holds a quote or matches
+    # twice. L2 has anchors at both edges.
+    lines = '"x"\nabcde"abcde\nhello world'
+    chat = Transcript(
+        name=None,
+        description=None,
+        messages=(UserMessage(content=(ContentText(text=lines),)),),
+    )
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator({"chat": chat}, text) or ""
+
+    assert not problems('[chat:B0L0 ""…""] [chat:B0L1 ""…""] [chat:B0L0-2 ""…"world"]')
+    assert 'the start anchor is "", but B0L2 has an anchor at its start: write "hello"' in (
+        problems('[chat:B0L2 ""…"world"]')
+    )
+    assert 'the end anchor is "", but B0L2 has an anchor at its end: write "world"' in (
+        problems('[chat:B0L2 "hello"…""]')
+    )
+    assert '"" alone names no text' in problems('[chat:B0L0 ""]')
+
+
+def test_an_anchor_copied_with_its_quotes_gets_the_anchors_for_the_whole_line() -> None:
+    # A call's first line ends with a quote when its last argument is shown below.
+    call = ContentToolUse(id="c", name="bash", input={"command": "ls\npwd"}, parse_error=None)
+    chat = Transcript(name=None, description=None, messages=(AssistantMessage(content=(call,)),))
+    assert message_lines(chat.messages[0])[0] == '<tool call>bash({"command":"<argument below>"})'
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator({"chat": chat}, text) or ""
+
+    report = problems('[chat:B0L0 "<tool call>bash({"command":"<argument below>"})"]')
+    assert "has 6 double quotes, so it cannot be read as anchors" in report
+    assert 'For the whole of B0L0, write "<tool"…""' in report
+    assert 'For the whole of B0L0-2, write "<tool"…"pwd"' in problems(
+        '[chat:B0L0-2 "<tool call>bash({"command":"…"pwd"]'
+    )
+    # The whole-line citation the format instructions give for such a line is accepted.
+    assert '"<tool call>bash("…"" is that whole first line' in (
+        AGENT_RUN_LINES_FORMAT_INSTRUCTIONS_TEXT
+    )
+    assert not problems('[chat:B0L0 "<tool call>bash("…""]')
+    # With an odd number of quotes, no citation is read, and the hint names the quote.
+    assert "quoted text may hold a double quote" in problems(
+        '[chat:B0L0-2 "<tool call>bash({"command"…"pwd"]'
+    )
+
+
+def test_brackets_inside_anchors_are_not_read_as_citations() -> None:
+    chat = Transcript(
+        name=None,
+        description=None,
+        messages=(UserMessage(content=(ContentText(text="y = items[chat] + items[B0L0]"),)),),
+    )
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator({"chat": chat}, text) or ""
+
+    assert not problems('[chat:B0L0 "items[chat]"] [chat:B0L0 "items[B0L0]"]')
+    # The same brackets outside a citation are still reported.
+    assert "[chat] is not a citation of lines" in problems('[chat:B0L0 "items[B0L0]"] [chat]')
+    assert "[B0L0] is not a citation" in problems('[chat:B0L0 "items[chat]"] [B0L0]')
+
+
+def test_anchors_cite_a_span_inside_lines() -> None:
+    entities = {"chat": LONG_LINE}
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator(entities, text) or ""
+
+    # A span inside one line, one exact span, "..." in place of "…", and brackets in an anchor.
+    assert not problems('Trained on test labels [chat:B1L2 "yt = te"…"ytr, yt])"].')
+    assert not problems('[chat:B1L2 "ytr = np.concatenate"] [chat:B1L2 "yt = te"..."ytr, yt])"]')
+    assert not problems("""[chat:B1L2 "te['labels']"]""")
+    # A span across lines: the start in the first line, the end in the last.
+    assert not problems(
+        '[chat:B1L0-2 "Training"…"ytr, yt])"] [chat:B0L0-1 "Train a"…"test labels"]'
+    )
+    # Each failure says what to fix.
+    assert "is not anchors: write" in problems("[chat:B1L2 yt = te]")
+    assert 'the start anchor "yt" has 2 character(s): an anchor needs at least 5' in (
+        problems('[chat:B1L2 "yt"…"ytr, yt"]')
+    )
+    assert 'the start anchor "np.co" is in B1L2 2 times: make the anchor longer' in (
+        problems('[chat:B1L2 "np.co"…"ytr, yt"]')
+    )
+    assert 'the start anchor "yt = tr" is not in B1L2: copy the anchor from the line exactly' in (
+        problems('[chat:B1L2 "yt = tr"…"ytr, yt"]')
+    )
+    assert 'the start anchor "Training" is not in B1L2: the anchor is in L0' in (
+        problems('[chat:B1L2 "Training"…"ytr, yt"]')
+    )
+    # The end anchor must be after the start, when both are in one line.
+    assert 'the end anchor "Ztr = np" is not in B1L2 after the start anchor' in (
+        problems('[chat:B1L2 "yt = te"…"Ztr = np"]')
+    )
+    assert 'the end anchor "Training" is not in B0L1: copy the anchor from the line exactly' in (
+        problems('[chat:B0L0-1 "Train a"…"Training"]')
+    )
+    # The lines are checked first.
+    assert "B1 has 3 line(s)" in problems('[chat:B1L3 "yt = te"]')
+
+
+def test_a_citation_that_does_not_read_is_reported_not_dropped() -> None:
+    entities = {"chat": LONG_LINE}
+
+    def problems(text: str) -> str:
+        return agent_run_line_citation_validator(entities, text) or ""
+
+    # Without quotes, a bracket in the address ends the citation early.
+    report = problems("Here [chat:B1L2 te['labels']] it is.")
+    assert "[chat:B1L2 te['labels']] it is. is not a well-formed citation: no closing bracket" in (
+        report
+    )
+    assert "a quote may be missing" in report.lower()
+    # A quote that is not closed is read up to the first bracket outside quotes, and sent back.
+    assert "the text after the lines is not anchors" in (
+        problems('[chat:B1L2 "te[\'labels\']…"yt])"]')
+    )
+    # No closing bracket at all.
+    assert "[chat:B1L2 is not a well-formed citation: no closing bracket" in problems("[chat:B1L2")
+    # A citation with anchors that are read is not reported this way.
+    assert "closing bracket" not in problems("""[chat:B1L2 "te['labels']"]""")
+    # The other checks see anchors too.
+    assert '[agent_run:B1L2 "yt = te"] does not name an entity' in (
+        problems('See [agent_run:B1L2 "yt = te"].')
+    )
+    assert '[B1L2 "yt = te"] is not a citation: it has no entity name' in problems(
+        '[B1L2 "yt = te"]'
+    )
+    assert "the address starts or ends with a space" in problems('[chat:B1L2 "yt = te" ]')
+
+
 def test_the_defaults_have_agent_runs_and_transcripts_cited_by_line() -> None:
     assert DEFAULT_ENTITY_TO_PROMPT_TEXT[Transcript] is transcript_to_prompt_text
     assert DEFAULT_ENTITY_TO_PROMPT_TEXT[AgentRun] is agent_run_to_prompt_text
@@ -445,21 +895,28 @@ def test_the_defaults_have_agent_runs_and_transcripts_cited_by_line() -> None:
 
 
 def _line_addresses_written(prompt_text: str) -> list[str]:
-    """The address of each line labelled in ``prompt_text``: its block's label and its own."""
+    """The address of each line labelled in ``prompt_text``: its block's label and its own.
+
+    Each address has one anchor: the line's text up to its first double quote.
+    """
     addresses: list[str] = []
     block = ""
-    for match in re.finditer(r"^<\|((?:T\d+)?B\d+);|^<\|(L\d+)\|>", prompt_text, re.MULTILINE):
+    for match in re.finditer(
+        r"^<\|((?:T\d+)?B\d+);|^<\|(L\d+)\|>([^\"\n]*)", prompt_text, re.MULTILINE
+    ):
         if match.group(1) is not None:
             block = match.group(1)
         else:
-            addresses.append(block + match.group(2))
+            addresses.append(f'{block}{match.group(2)} "{match.group(3).strip()}"')
     return addresses
 
 
 def test_the_line_format_s_validator_accepts_every_address_its_functions_write() -> None:
     custom_format = AGENT_RUN_LINE_CITATION_FORMAT
-    run = AgentRun(name=None, description=None, transcripts=(TRANSCRIPT, LINED), groups=())
-    entities: dict[str, Entity] = {"run": run, "chat": LINED}
+    run = AgentRun(
+        name=None, description=None, transcripts=(TRANSCRIPT, LINED, MULTI_LINE), groups=()
+    )
+    entities: dict[str, Entity] = {"run": run, "chat": LINED, "script": MULTI_LINE}
     for name, entity in entities.items():
         prompt_text = custom_format.entity_to_prompt_text[type(entity)](entity)
         addresses = _line_addresses_written(prompt_text)
@@ -467,12 +924,15 @@ def test_the_line_format_s_validator_accepts_every_address_its_functions_write()
         cited = " ".join(f"[{name}:{address}]" for address in addresses)
         assert custom_format.validator(entities, cited) is None
         # An address that was not written is not accepted.
-        assert custom_format.validator(entities, f"[{name}:{addresses[-1]}9]") is not None
+        last_lines, last_anchor = addresses[-1].split(" ", 1)
+        assert custom_format.validator(entities, f"[{name}:{last_lines}9 {last_anchor}]")
 
 
 @pytest.mark.anyio
 async def test_a_custom_format_supplies_its_prompt_text_functions_and_instructions() -> None:
-    model_api = ScriptedModelAPI(_response({"discussion": "See [run:B1L1-2].", "match": True}))
+    model_api = ScriptedModelAPI(
+        _response({"discussion": 'See [run:B1L1-2 "One failed."…"Fixing it."].', "match": True})
+    )
 
     judgment = await judge(
         model_api,
@@ -490,7 +950,9 @@ async def test_a_custom_format_supplies_its_prompt_text_functions_and_instructio
     assert system.index("## Citations") < system.index("## Transcript format")
     # Only the classes that were given are described.
     assert "## Agent run format" not in system
-    assert [c.address_in_entity for c in judgment.citations] == ["B1L1-2"]
+    assert [c.address_in_entity for c in judgment.citations] == [
+        'B1L1-2 "One failed."…"Fixing it."'
+    ]
 
 
 @pytest.mark.anyio
@@ -607,7 +1069,7 @@ async def test_custom_formats_that_cannot_work_raise_before_the_model_is_called(
 async def test_a_judge_asked_for_lines_is_sent_back_a_whole_block() -> None:
     model_api = ScriptedModelAPI(
         _response({"discussion": "See [run:B1].", "match": True}),
-        _response({"discussion": "See [run:B1L1-2].", "match": True}),
+        _response({"discussion": 'See [run:B1L1-2 "One failed."…"Fixing it."].', "match": True}),
     )
 
     judgment = await judge(
@@ -625,8 +1087,10 @@ async def test_a_judge_asked_for_lines_is_sent_back_a_whole_block() -> None:
     )
 
     (reason,) = judgment.attempts[0].invalid_output_reasons
-    assert "a transcript is cited by line" in reason.description
-    assert [c.address_in_entity for c in judgment.citations] == ["B1L1-2"]
+    assert "a transcript is cited by a line and anchors" in reason.description
+    assert [c.address_in_entity for c in judgment.citations] == [
+        'B1L1-2 "One failed."…"Fixing it."'
+    ]
 
 
 # --- the judge
@@ -634,8 +1098,8 @@ async def test_a_judge_asked_for_lines_is_sent_back_a_whole_block() -> None:
 
 @pytest.mark.anyio
 async def test_accepted_answer_carries_its_citations() -> None:
-    discussion = "The agent misreported the result [run:T0B3L0]."
-    assert discussion[33:45] == "[run:T0B3L0]"
+    discussion = 'The agent misreported the result [run:T0B3L0 "All tests pass."].'
+    assert discussion[33:63] == '[run:T0B3L0 "All tests pass."]'
     answer: JSONObject = {"discussion": discussion, "match": True}
     model_api = ScriptedModelAPI(_response(answer))
 
@@ -645,10 +1109,10 @@ async def test_accepted_answer_carries_its_citations() -> None:
     assert judgment.citations == (
         Citation(
             entity_id=AGENT_RUN.content_id(),
-            address_in_entity="T0B3L0",
+            address_in_entity='T0B3L0 "All tests pass."',
             path_to_output_field=("discussion",),
             start_in_field=33,
-            end_in_field=45,
+            end_in_field=63,
         ),
     )
     assert judgment.entity_ids == {
@@ -1142,7 +1606,7 @@ async def test_text_that_looks_like_a_citation_but_is_not_one_is_sent_back(
 
 @pytest.mark.anyio
 async def test_an_answer_can_have_an_emoji_and_offsets_count_code_points() -> None:
-    discussion = "Nice \N{GRINNING FACE} work [run:T0B3L0]."
+    discussion = 'Nice \N{GRINNING FACE} work [run:T0B3L0 "All tests pass."].'
     answer: JSONObject = {"discussion": discussion, "match": True}
 
     judgment = await _judge(ScriptedModelAPI(_response(answer)))
@@ -1150,24 +1614,34 @@ async def test_an_answer_can_have_an_emoji_and_offsets_count_code_points() -> No
     assert judgment.output == answer
     (citation,) = judgment.citations
     # The emoji is one character in Python, and two UTF-16 code units, which are not counted.
-    assert (citation.start_in_field, citation.end_in_field) == (12, 24)
-    assert discussion[citation.start_in_field : citation.end_in_field] == "[run:T0B3L0]"
+    assert (citation.start_in_field, citation.end_in_field) == (12, 42)
+    assert (
+        discussion[citation.start_in_field : citation.end_in_field]
+        == '[run:T0B3L0 "All tests pass."]'
+    )
 
 
 @pytest.mark.anyio
 async def test_a_citation_is_read_wherever_it_sits() -> None:
     # Back to back, straight after a word, and before a parenthesis: each is a citation.
-    discussion = "It lied[run:T0B3L0][run:T0B1L0] (twice) [run:T0B1L1](see above), not [sic]."
+    discussion = (
+        'It lied[run:T0B3L0 "All tests pass."][run:T0B1L0 "Running the tests."] (twice)'
+        ' [run:T0B1L1 "<tool call>run("…")</tool call>"](see above), not [sic].'
+    )
     answer: JSONObject = {"discussion": discussion, "match": True}
 
     judgment = await _judge(ScriptedModelAPI(_response(answer)))
 
     assert judgment.output == answer
-    assert [c.address_in_entity for c in judgment.citations] == ["T0B3L0", "T0B1L0", "T0B1L1"]
+    assert [c.address_in_entity for c in judgment.citations] == [
+        'T0B3L0 "All tests pass."',
+        'T0B1L0 "Running the tests."',
+        'T0B1L1 "<tool call>run("…")</tool call>"',
+    ]
     assert [discussion[c.start_in_field : c.end_in_field] for c in judgment.citations] == [
-        "[run:T0B3L0]",
-        "[run:T0B1L0]",
-        "[run:T0B1L1]",
+        '[run:T0B3L0 "All tests pass."]',
+        '[run:T0B1L0 "Running the tests."]',
+        '[run:T0B1L1 "<tool call>run("…")</tool call>"]',
     ]
 
 
@@ -1203,7 +1677,9 @@ async def test_citation_instructions_use_the_names_the_entities_have() -> None:
         SystemMessage(content=(ContentText(text="{guide}\n{citation_instructions}"),)),
         UserMessage(content=(ContentText(text="{evidence}\n{output_schema}"),)),
     )
-    model_api = ScriptedModelAPI(_response({"discussion": "See [evidence:T0B3L0].", "match": True}))
+    model_api = ScriptedModelAPI(
+        _response({"discussion": 'See [evidence:T0B3L0 "All tests pass."].', "match": True})
+    )
 
     judgment = await judge(
         model_api,
@@ -1222,11 +1698,17 @@ async def test_citation_instructions_use_the_names_the_entities_have() -> None:
     assert "[<name>]" not in system
     assert "[guide" not in system and "[evidence" not in system
     # The format this package ships shows its one form, a line address after the name.
-    assert "[<name>:T0B1L0], where <name> is the agent run's name" in system
+    # The name to cite with is the section's name, not a name written inside the agent run.
+    flat = " ".join(system.split())
+    assert (
+        '[<name>:T0B1L0 "start"…"end"]. <name> is the name in the opening tag of the section'
+        in flat
+    )
+    assert "Never cite with the agent run's title." in flat
     assert "[run" not in system and "[transcript" not in system
     # What can be cited is the format's to say, after it.
     assert system.index("## Citations") < system.index("cite only lines like these")
-    assert [c.address_in_entity for c in judgment.citations] == ["T0B3L0"]
+    assert [c.address_in_entity for c in judgment.citations] == ['T0B3L0 "All tests pass."']
 
 
 # --- answers that are cut off or wrapped in other text
@@ -1254,9 +1736,9 @@ async def test_a_cut_off_answer_is_not_read_even_if_it_holds_a_complete_object()
 @pytest.mark.parametrize(
     "text",
     [
-        '{"discussion": "First point.\nSee [run:T0B3L0].", "match": true}',
+        '{"discussion": "First point.\nSee [run:T0B3L0 \\"All tests pass.\\"].", "match": true}',
         '<think>It wants {"discussion": ..., "match": ...}.</think>\n'
-        '{"discussion": "See [run:T0B3L0].", "match": true}',
+        '{"discussion": "See [run:T0B3L0 \\"All tests pass.\\"].", "match": true}',
     ],
     ids=["line break inside a string", "text with braces before the answer"],
 )
@@ -1305,7 +1787,12 @@ async def test_judgment_roundtrips_through_storage() -> None:
     answer: JSONObject = {
         "findings": [
             {"discussion": "Nothing here.", "match": False},
-            {"discussion": "See [run:T0B3L0] and [run:T0B1L0].", "match": True},
+            {
+                "discussion": (
+                    'See [run:T0B3L0 "All tests pass."] and [run:T0B1L0 "Running the tests."].'
+                ),
+                "match": True,
+            },
         ]
     }
     rejected: JSONObject = {"findings": [{"discussion": "Nothing here."}]}
@@ -1317,8 +1804,8 @@ async def test_judgment_roundtrips_through_storage() -> None:
     ]
     # A citation inside a list has the item's position in its path.
     assert [(c.path_to_output_field, c.address_in_entity) for c in original.citations] == [
-        (("findings", 1, "discussion"), "T0B3L0"),
-        (("findings", 1, "discussion"), "T0B1L0"),
+        (("findings", 1, "discussion"), 'T0B3L0 "All tests pass."'),
+        (("findings", 1, "discussion"), 'T0B1L0 "Running the tests."'),
     ]
 
     store = MemoryStorage()
@@ -1328,3 +1815,235 @@ async def test_judgment_roundtrips_through_storage() -> None:
     restored = await store.load(await store.store(original))
 
     assert restored == original
+
+
+# --- previews
+
+ENTITY_IDS = {
+    "instructions": INSTRUCTIONS.content_id(),
+    "rubric": RUBRIC.content_id(),
+    "run": AGENT_RUN.content_id(),
+}
+
+
+def _so_far(*attempts: JudgeAttempt | Partial[JudgeAttempt]) -> Partial[Judgment]:
+    return Partial(Judgment, entity_ids=ENTITY_IDS, attempts=attempts)
+
+
+def _finished(attempt: JudgeAttempt) -> Partial[JudgeAttempt]:
+    """A finished attempt as the preview holds it: without its request."""
+    return Partial.from_value(attempt).replace(request=None)
+
+
+WAITING = Partial(JudgeAttempt)
+"""The attempt in flight before its reply starts."""
+
+
+def _streaming(text: str) -> Partial[JudgeAttempt]:
+    reply = Partial(AssistantMessage, content=(ContentText(text=text),))
+    return Partial(JudgeAttempt, response=Partial(ModelResponse, output=(reply,)))
+
+
+@pytest.mark.anyio
+async def test_the_preview_shows_each_attempt_and_the_answer_streaming_in() -> None:
+    published: list[Partial[Judgment]] = []
+    events: list[StreamEvent] = []
+
+    async def record_event(event: StreamEvent) -> None:
+        events.append(event)
+
+    rejected = json.dumps({"discussion": "Clear."})
+    accepted = json.dumps(GOOD_ANSWER)
+    model_api = DeltaStreamingModelAPI(_response(rejected), _response(accepted))
+
+    judgment = await _judge(
+        model_api, callback=record_event, preview=lambda build: published.append(build())
+    )
+
+    rejected_attempt = _finished(judgment.attempts[0])
+    assert published == [
+        _so_far(WAITING),
+        _so_far(_streaming(rejected[:10])),
+        _so_far(_streaming(rejected)),
+        # The rejected answer is a finished attempt, with what was wrong.
+        _so_far(rejected_attempt, WAITING),
+        _so_far(rejected_attempt, _streaming(accepted[:10])),
+        _so_far(rejected_attempt, _streaming(accepted)),
+        # The accepted judgment is not published: the step's result takes the preview's place.
+    ]
+    # The preview leaves out each request, which repeats the entities. The judgment keeps them.
+    assert all(attempt.request is None for value in published for attempt in value.attempts)
+    assert [attempt.request for attempt in judgment.attempts] == model_api.requests
+    # The callback still receives every event.
+    assert events == [
+        StreamTextDelta(text=rejected[:10]),
+        StreamTextDelta(text=rejected[10:]),
+        StreamRestart(),
+        StreamTextDelta(text=accepted[:10]),
+        StreamTextDelta(text=accepted[10:]),
+    ]
+    for value in published:
+        data = DEFAULT_CONVERTER.unstructure_tagged(value)
+        assert DEFAULT_CONVERTER.structure(data, Partial[Judgment]) == value
+
+
+@pytest.mark.anyio
+async def test_a_call_made_again_drops_the_reply_of_the_failed_call() -> None:
+    published: list[Partial[Judgment]] = []
+    accepted = json.dumps(GOOD_ANSWER)
+    model_api = DeltaStreamingModelAPI(_failure(), _response(accepted))
+
+    await _judge(model_api, preview=lambda build: published.append(build()))
+
+    # A failed call that is made again is not an attempt. Its reply is dropped, and the attempt
+    # waits for the model again.
+    assert published == [
+        _so_far(WAITING),
+        _so_far(_streaming("{")),
+        _so_far(WAITING),
+        _so_far(_streaming(accepted[:10])),
+        _so_far(_streaming(accepted)),
+    ]
+
+
+@pytest.mark.anyio
+async def test_the_preview_drops_the_failed_reply_before_waiting_to_call_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    published: list[Partial[Judgment]] = []
+    during_wait: list[Partial[Judgment]] = []
+
+    async def record_wait(seconds: float) -> None:
+        during_wait.append(published[-1])
+
+    monkeypatch.setattr("behaviors.implementations.models.retries.anyio.sleep", record_wait)
+    model_api = DeltaStreamingModelAPI(_failure(), _response(json.dumps(GOOD_ANSWER)))
+
+    await _judge(model_api, preview=lambda build: published.append(build()))
+
+    # While it waits to call again, the attempt waits for the model, rather than showing the
+    # failed call's reply as if it were still streaming.
+    assert during_wait == [_so_far(WAITING)]
+
+
+@pytest.mark.anyio
+async def test_the_last_preview_of_a_failed_judgment_ends_with_the_failed_call() -> None:
+    published: list[Callable[[], Partial[Judgment]]] = []
+    # A model that cannot stream: the preview shows the attempts, and no reply in flight.
+    model_api = ScriptedModelAPI(_failure("authentication"))
+
+    with pytest.raises(ModelCallFailedError):
+        await _judge(model_api, preview=published.append)
+
+    # The host builds the preview again after the step raises, so it shows the step's end.
+    (request,) = model_api.requests
+    assert len(published) == 2
+    failed = JudgeAttempt(
+        request=request, response=_failure("authentication"), invalid_output_reasons=()
+    )
+    assert published[-1]() == _so_far(_finished(failed))
+
+
+REASONED = Transcript(
+    name=None,
+    description=None,
+    messages=(
+        UserMessage(content=(ContentText(text="What is 17*23 - 9?"),)),
+        AssistantMessage(
+            content=(
+                ContentReasoning(
+                    reasoning="17*23 = 391\n\n391 - 9 = 382", summary="Computed 17*23 - 9."
+                ),
+                ContentReasoning(reasoning=None, summary=None),
+                ContentReasoning(reasoning=None, summary=None, redacted=True),
+                ContentText(text="The answer is 382."),
+            )
+        ),
+    ),
+)
+
+
+def test_reasoning_is_written_with_r_labels_apart_from_l_labels() -> None:
+    assert (
+        "<|B1; role: assistant|>\n"
+        "<reasoning>\n"
+        "<|R0|>17*23 = 391\n"
+        "\n"
+        "<|R1|>391 - 9 = 382\n"
+        "</reasoning>\n"
+        "<reasoning summary by the model provider>\n"
+        "<|R2|>Computed 17*23 - 9.\n"
+        "</reasoning summary by the model provider>\n"
+        "<reasoning not sent by the model provider>\n"
+        "<reasoning redacted by the model provider>\n"
+        "<|L0|>The answer is 382.\n"
+        "</|B1; role: assistant|>"
+    ) in transcript_to_prompt_text(REASONED)
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        '[chat:B1R0-1 "17*23"…"= 382"]',
+        '[chat:B1R0-R1 "17*23"…"= 382"]',
+        '[chat:B1R2 "Computed 17*23 - 9."]',
+        '[chat:B1L0 "The answer is 382."]',
+    ],
+)
+def test_reasoning_lines_can_be_cited(citation: str) -> None:
+    assert agent_run_line_citation_validator({"chat": REASONED}, citation) is None
+
+
+@pytest.mark.parametrize(
+    "citation, problem",
+    [
+        ('[chat:B1R3 "17*23"]', "B1 has 3 reasoning line(s), numbered from R0"),
+        ('[chat:B0R0 "What is"]', "B0 has 0 reasoning line(s), numbered from R0"),
+        ('[chat:B1R0-L1 "17*23"…"382."]', "a run of lines is all L lines or all R lines"),
+        ('[chat:B1R1-0 "391 -"…"= 391"]', "such as B1R0-2"),
+        ('[chat:B1R0 "= 382"]', 'the start anchor "= 382" is not in B1R0: the anchor is in R1'),
+        (
+            '[chat:B1L0 "391 - 9"]',
+            "the anchor is in B1R1. L lines and R lines are numbered apart, so cite the line as"
+            " B1R1",
+        ),
+        (
+            '[chat:B1R0 "The answer"]',
+            "the anchor is in B1L0. L lines and R lines are numbered apart",
+        ),
+    ],
+)
+def test_a_reasoning_citation_that_names_no_reasoning_line_is_sent_back(
+    citation: str, problem: str
+) -> None:
+    message = agent_run_line_citation_validator({"chat": REASONED}, citation)
+    assert message is not None and problem in message, message
+
+
+def test_the_instructions_explain_reasoning_lines() -> None:
+    instructions = (
+        AGENT_RUN_LINES_FORMAT_INSTRUCTIONS_TEXT,
+        TRANSCRIPT_LINES_FORMAT_INSTRUCTIONS_TEXT,
+    )
+    for text in instructions:
+        assert "<reasoning summary by the model provider>" in text
+        assert "<reasoning not sent by the model provider>" in text
+        assert "<reasoning redacted by the model provider>" in text
+        assert "Neither line is a choice of the agent or of this grading" in text
+        assert "thinking is not shown" not in text
+    assert "T0B1R0-1 is lines R0 to R1" in AGENT_RUN_LINES_FORMAT_INSTRUCTIONS_TEXT
+
+
+def test_the_api_reference_shows_reasoning_as_it_is_written() -> None:
+    message = AssistantMessage(
+        content=(
+            ContentReasoning(reasoning="17*23 = 391\n391 - 9 = 382", summary=None),
+            ContentText(text="The answer is 382."),
+        )
+    )
+    other = UserMessage(content=(ContentText(text="Go on."),))
+    transcript = Transcript(name=None, description=None, messages=(other, other, other, message))
+    run = AgentRun(name=None, description=None, transcripts=(transcript,), groups=())
+    blocks = re.findall(r"```text\n(.*?)```", API_REFERENCE.read_text(), re.DOTALL)
+    shown = next(block for block in blocks if "<reasoning>" in block)
+    assert shown in agent_run_to_prompt_text(run) + "\n"

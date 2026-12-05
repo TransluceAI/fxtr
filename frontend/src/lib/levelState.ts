@@ -32,6 +32,9 @@ export type CardMode = 'invocations' | 'data' | 'keys'
 export interface CardTableState {
   sliceKey: string
   mode: CardMode
+  /** Whether the reader chose `mode` (the card's mode control, or its failed count). Until then a
+   *  workflow's card shows the mode its run's state says (`lib/cardTable.ts`). */
+  modePicked: boolean
   filters: Record<string, string>
   sort: Sort | null
   offset: number | 'last'

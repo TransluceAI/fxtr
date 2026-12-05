@@ -35,6 +35,7 @@ from behaviors.judging.citations import (
     citation_instructions_text,
     find_citations_in_output,
 )
+from behaviors.rollouts.chat_preview import StreamedReply
 from behaviors.types.content import ContentText
 from behaviors.types.failure import FailureCategory, ModelCallFailure
 from behaviors.types.json import JSONObject, JSONValue
@@ -47,11 +48,12 @@ from behaviors.types.response import (
     StopMaxTokens,
 )
 from behaviors.types.retry import RetryConfig
-from behaviors.types.streaming import StreamEventCallback, StreamRestart
+from behaviors.types.streaming import StreamEvent, StreamEventCallback, StreamRestart
 from fxtr.core.entities import Entity
 from fxtr.core.entity_data import EntityID
 from fxtr.entity_defns.dataclass_bases import TaggedDataclass
 from fxtr.entity_defns.dataclass_entity import DataclassEntity
+from fxtr.entity_defns.partial import Partial
 
 type EntityToPromptText = Callable[[Entity], str]
 """A function that writes one entity as text for the judge model to read.
@@ -114,6 +116,17 @@ class CustomFormat:
             ``entity_to_prompt_text``. ``judge`` puts the text where the template has
             ``{citation_instructions}``, for each class it was given an entity of. Leave it
             empty if there is nothing to explain.
+        viewer_params: A function that takes a citation's ``address_in_entity`` and returns
+            the params that open the viewer's panel of the cited entity at that place, or None
+            for an address it cannot place. Coding agents use it to make links that cite
+            (``fxtr jobs link``). Leave it None when no address can be placed: a link then opens
+            the whole entity.
+        address_problem: A function that takes the cited entity and a citation's
+            ``address_in_entity``. It returns what is wrong with the address in that entity, or
+            None if nothing is. ``fxtr jobs link`` calls it before it makes a link, so that a
+            coding agent's citation names a place that exists. Use the check that
+            ``validator`` uses for one address, so that judges and agents get the same check.
+            Leave it None when there is no such check: links are then made unchecked.
     """
 
     name: str
@@ -121,6 +134,8 @@ class CustomFormat:
     validator: CustomFormatValidator
     entity_to_prompt_text: Mapping[type[Entity], EntityToPromptText]
     entity_instructions: Mapping[type[Entity], str]
+    viewer_params: Callable[[str], dict[str, JSONValue] | None] | None = None
+    address_problem: Callable[[Entity, str], str | None] | None = None
 
     def schema(self, *, description: str) -> JSONObject:
         """The schema for one field of this format, to use inside an output schema.
@@ -238,6 +253,7 @@ async def judge(
     output_schema: JSONObject,
     sampling: SamplingParams,
     callback: StreamEventCallback | None = None,
+    preview: Callable[[Callable[[], Partial[Judgment]]], object] | None = None,
     custom_formats: Sequence[CustomFormat] = (),
     max_answers: int = 3,
     retry: RetryConfig = RetryConfig(),
@@ -273,6 +289,20 @@ async def judge(
         sampling: The sampling parameters for each call.
         callback: Receives the events of each call if ``model_api`` can stream. A
             ``StreamRestart`` is sent before every call after the first.
+        preview: Receives the judgment so far, so you can watch it while ``judge`` runs. In a
+            step, pass ``context.preview``. ``judge`` calls it with a function that builds a
+            ``Partial[Judgment]``, so the value is built only when it is read. ``judge`` calls
+            it when each attempt starts, each time the reply changes while it streams, and
+            before it raises ``ModelCallFailedError``. It does not call it before it returns,
+            because the step's result then takes the preview's place. In the judgment so far,
+            ``entity_ids`` is set, and ``output`` and ``citations`` are None. ``attempts`` holds
+            a ``Partial[JudgeAttempt]`` for each finished attempt, with its ``response`` and
+            ``invalid_output_reasons``. Then it holds one for the attempt in flight: its
+            ``response`` is a ``Partial[ModelResponse]`` whose ``output`` is the reply so far
+            (None before the reply starts), and its ``invalid_output_reasons`` is None. In each
+            attempt, ``request`` is None: each request repeats the entities, so the preview
+            leaves the requests out. The judgment that ``judge`` returns has them. The reply
+            streams only if ``model_api`` can stream.
         custom_formats: Every ``CustomFormat`` that ``output_schema`` has a field of.
         max_answers: How many answers the model gets in total. Each answer that is not accepted
             goes back to the model with what was wrong, until it has given this many. Must be a
@@ -348,6 +378,8 @@ async def judge(
     answer_validator, checked_values = _answer_validator(output_schema, validators, entities)
 
     attempts: list[JudgeAttempt] = []
+    # The reply of the call being made, so far. None between calls.
+    reply_in_flight: StreamedReply | None = None
 
     def judgment(output: JSONObject | None, citations: tuple[Citation, ...]) -> Judgment:
         return Judgment(
@@ -357,6 +389,24 @@ async def judge(
             attempts=tuple(attempts),
         )
 
+    def build_judgment_so_far() -> Partial[Judgment]:
+        # Without requests: each one holds the entities as prompt text, so they would be most of
+        # every preview written and read. The preview shows the answers and why each failed.
+        attempts_so_far = [
+            Partial.from_value(attempt).replace(request=None) for attempt in attempts
+        ]
+        if reply_in_flight is not None:
+            message = reply_in_flight.message
+            response = None if message is None else Partial(ModelResponse, output=(message,))
+            attempts_so_far.append(Partial(JudgeAttempt, response=response))
+        return Partial(Judgment, entity_ids=entity_ids, attempts=tuple(attempts_so_far))
+
+    async def on_event(event: StreamEvent) -> None:
+        if preview is not None and reply_in_flight is not None and reply_in_flight.apply(event):
+            preview(build_judgment_so_far)
+        if callback is not None:
+            await callback(event)
+
     while True:
         request = ModelRequest(
             context=context,
@@ -365,19 +415,25 @@ async def judge(
             parallel_tool_calls=None,
             sampling=sampling,
         )
+        reply_in_flight = StreamedReply()
+        if preview is not None:
+            preview(build_judgment_so_far)
         response = await generate_with_retries(
             model_api,
             request,
             retry=retry,
             failure_categories_to_retry=categories_to_retry,
-            callback=callback,
+            callback=on_event if callback is not None or preview is not None else None,
         )
+        reply_in_flight = None
         if isinstance(response, ModelCallFailure):
             attempts.append(
                 JudgeAttempt(request=request, response=response, invalid_output_reasons=())
             )
             if response.category in _FAILURE_CATEGORIES_TO_RECORD:
                 return judgment(None, ())
+            if preview is not None:
+                preview(build_judgment_so_far)
             # Raised, not returned: a step that returned this would have it cached.
             raise ModelCallFailedError(response)
         output, citations, invalid_output_reasons = _read_answer(

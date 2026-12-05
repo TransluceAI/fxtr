@@ -41,7 +41,16 @@ it('asks its parent for a configuration and takes only the parent window answer'
   frame.deliver(frame.parent, { type: 'something-else' })
   // Fields the frame does not know are ignored, not refused: the parent page keeps its own.
   frame.deliver(frame.parent, { type: CONFIG_MESSAGE, config: { ...CONFIG, expiresAt: '2026-10-19T00:00:00Z' } })
-  expect(await received).toEqual({ ...CONFIG, expiresAt: '2026-10-19T00:00:00Z' })
+  expect(await received).toEqual({ config: { ...CONFIG, expiresAt: '2026-10-19T00:00:00Z' }, theme: 'system' })
+})
+
+it('takes the reader’s theme with the configuration, and follows the system without a known one', async () => {
+  for (const [theme, applied] of [['dark', 'dark'], ['light', 'light'], ['system', 'system'], ['sepia', 'system'], [undefined, 'system']]) {
+    const frame = aFrame()
+    const received = receiveHostedConfig(frame.self, { timeoutMs: 1000 })
+    frame.deliver(frame.parent, { type: CONFIG_MESSAGE, config: CONFIG, theme })
+    expect(await received).toEqual({ config: CONFIG, theme: applied })
+  }
 })
 
 it('gives up when the parent never answers', async () => {
@@ -67,7 +76,7 @@ it('refuses an API or a bundle on another origin, as the viewer would run its co
   const received = receiveHostedConfig(frame.self, { timeoutMs: 1000 })
   frame.deliver(frame.parent, { type: CONFIG_MESSAGE, config: foreign[0] })
   frame.deliver(frame.parent, { type: CONFIG_MESSAGE, config: local })
-  expect(await received).toEqual(local)
+  expect((await received).config).toEqual(local)
 })
 
 it('keeps listening for a renewed token for the same job', async () => {
@@ -75,7 +84,7 @@ it('keeps listening for a renewed token for the same job', async () => {
   const onRenewal = vi.fn()
   const received = receiveHostedConfig(frame.self, { timeoutMs: 1000, onRenewal })
   frame.deliver(frame.parent, { type: CONFIG_MESSAGE, config: CONFIG })
-  expect(await received).toEqual(CONFIG)
+  expect((await received).config).toEqual(CONFIG)
   const renewal = { ...CONFIG, token: 'viewer-token-2' }
   // The same checks as the first answer: not from another window, nor for another origin, nor,
   // being a renewal, for another job.
@@ -105,20 +114,26 @@ it('configures authenticated reads of a hub job without local endpoints or event
   expect(config.viewsBase).toBe('https://content.hub.test/v1/viewer/pub/assets/cap')
   expect(config.headers).toEqual({ authorization: 'Bearer viewer-token' })
   expect([config.sourceBase, config.fileUrl, config.experimentReadmeUrl, config.eventsUrl]).toEqual([null, null, null, null])
-  expect([config.previewsBase, config.jobCommitsUrl, config.starredUrl]).toEqual([null, null, null])
-  expect(config.notice).toContain('different commit')
+  expect([config.previewsBase, config.starredUrl]).toEqual([null, null])
+  expect(config.jobCommitsUrl).toBe('https://content.hub.test/v1/viewer/pub/api/job_commits')
+  expect(config.notice?.detail).toContain('different commit')
   expect(parent.postMessage).not.toHaveBeenCalled()
-  expect(config.detailsAction?.label).toBe('Job details and sharing')
+  expect(config.detailsAction?.label).toBe('job details and sharing')
   config.detailsAction?.run()
   expect(parent.postMessage).toHaveBeenCalledWith({ type: ACTION_MESSAGE, action: 'details' }, '*')
+  expect(config.framedJob?.id).toBe(CONFIG.jobId)
+  config.framedJob?.open('job-other', '#job=job-other&card=step')
+  expect(parent.postMessage).toHaveBeenCalledWith({ type: ACTION_MESSAGE, action: 'open-job', jobId: 'job-other', fragment: '#job=job-other&card=step' }, '*')
   config.onShown?.()
   expect(parent.postMessage).toHaveBeenCalledWith({ type: SHOWN_MESSAGE }, '*')
+  config.keepTheme?.('dark')
+  expect(parent.postMessage).toHaveBeenCalledWith({ type: ACTION_MESSAGE, action: 'theme', theme: 'dark' }, '*')
 })
 
 it('describes missing renderers and leaves matching renderers without a warning', () => {
   const fallback = hostedViewerConfig({ ...CONFIG, bundle: null })
   expect(fallback.viewsBase).toBeNull()
-  expect(fallback.notice).toContain('default renderers')
+  expect(fallback.notice?.text).toBe('renderers: default')
   expect(hostedViewerConfig({ ...CONFIG, bundleNote: 'commit' }).notice).toBeNull()
-  expect(hostedViewerConfig({ ...CONFIG, bundleNote: 'unknown-commit' }).notice).toContain('build commit is unknown')
+  expect(hostedViewerConfig({ ...CONFIG, bundleNote: 'unknown-commit' }).notice?.detail).toContain('build commit is unknown')
 })

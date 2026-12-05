@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react'
 import { isEditableTarget } from './keyboard'
 
-/** How long a card is held still after a slice change, at most: long enough for every card's
- *  table to read the new slice. */
+/** How long a card is held still after a slice change or a jump, at most: long enough for every
+ *  card's table to read what it shows. */
 const HOLD_MS = 10_000
 
 /** Keys that scroll the trace, and so let go of a held card. */
@@ -21,29 +21,41 @@ export function defaultAnchor(cards: readonly CardBox[], viewTop: number, viewBo
 
 /**
  * Hold one card of the trace still on screen while the cards around it change height (a slice
- * change, whose tables load their new rows when they arrive): `hold(id)` notes where the card with
- * `data-card-id={id}` is in the scroller (the default card when no id is given, `defaultAnchor`),
- * and every time a card, or the level, changes size the scroller is moved to put it back, before
- * the change is painted. It lets go when the trace is scrolled by hand (wheel, touch, scrollbar,
- * keys), another card is held, or after `HOLD_MS`.
+ * change, whose tables load their new rows when they arrive; a level just shown, whose cards'
+ * tables are still loading): `hold(card)` notes where the card is in the scroller, and every time
+ * a card, or the level, changes size the scroller is moved to put it back, before the change is
+ * painted. The card is the one with `data-card-id={card}`, an element of the trace itself (a card,
+ * or a row with no id: the return card's), or with none given the default card (`defaultAnchor`).
+ *
+ * `hold(card, offset)` holds it `offset` px below the scroller's top instead of where it is: what
+ * a jump to a card does, since a card jumped to while the trace is shorter than it will be (a card
+ * near its end, before the tables load) cannot be scrolled that far up yet, and gets there as the
+ * trace grows.
+ *
+ * It lets go when the trace is scrolled by hand (wheel, touch, scrollbar, keys), another card is
+ * held, or after `HOLD_MS`.
  */
 export function useScrollAnchor(scrollRef: RefObject<HTMLElement>, cardsRef: RefObject<HTMLElement>) {
   const held = useRef<(() => void) | null>(null)
   useEffect(() => () => held.current?.(), [])
-  return useCallback((id?: string) => {
+  return useCallback((card?: string | HTMLElement, at?: number) => {
     held.current?.()
     const scroller = scrollRef.current
     const cards = cardsRef.current
     if (!scroller || !cards) return
     const rows = Array.from(cards.querySelectorAll<HTMLElement>(':scope > [data-card-id]'))
     const viewTop = scroller.getBoundingClientRect().top
-    const anchorId = id ?? defaultAnchor(rows.map((row) => {
-      const box = row.getBoundingClientRect()
-      return { id: row.dataset.cardId!, top: box.top, bottom: box.bottom }
-    }), viewTop, viewTop + scroller.clientHeight)
-    const anchor = rows.find((row) => row.dataset.cardId === anchorId)
+    const anchorOf = (): HTMLElement | undefined => {
+      if (card instanceof HTMLElement) return card
+      const anchorId = card ?? defaultAnchor(rows.map((row) => {
+        const box = row.getBoundingClientRect()
+        return { id: row.dataset.cardId!, top: box.top, bottom: box.bottom }
+      }), viewTop, viewTop + scroller.clientHeight)
+      return rows.find((row) => row.dataset.cardId === anchorId)
+    }
+    const anchor = anchorOf()
     if (!anchor) return
-    const offset = anchor.getBoundingClientRect().top - viewTop
+    const offset = at ?? anchor.getBoundingClientRect().top - viewTop
     const restore = () => {
       if (!anchor.isConnected) return
       const drift = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset

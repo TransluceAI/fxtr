@@ -3,10 +3,11 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
-import { JobPicker, PREVIEW_DELAY } from '../src/components/JobPicker'
+import { JobPicker, PREVIEW_DELAY, PREVIEW_SWITCH_DELAY } from '../src/components/JobPicker'
 import * as time from '../src/lib/time'
 import type { JobSummary } from '../src/types'
 import type { Starred } from '../src/api/jobs'
+import { inProgress, overviewOf } from './fixtures'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
 
@@ -49,7 +50,9 @@ afterEach(() => {
   document.body.innerHTML = ''
   localStorage.clear()
   vi.clearAllMocks()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 /** The picker over a backend that has the commit view and starred jobs (the local viewer), or
@@ -69,6 +72,8 @@ async function openPicker({ local = true, history = HISTORY, getJobs = () => JOB
   let starred = initialStars
   const requests: string[] = []
   const summaryRequests: string[][] = []
+  /** The job of each overview read, in order. */
+  const overviewRequests: string[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const json = (data: unknown, status = 200) => ({ ok: status < 400, status, statusText: '', json: async () => structuredClone(data), text: async () => '' })
     if (url.startsWith('/api/job_commits')) return local ? json(history) : json(null, 404)
@@ -88,6 +93,11 @@ async function openPicker({ local = true, history = HISTORY, getJobs = () => JOB
       if (summaryError()) return json({ errors: [{ message: 'Could not read job summaries' }] })
       return json({ data: { jobSummariesByIds: getJobs().filter((job) => variables.ids.includes(job.id)) } })
     }
+    if (query.includes('levelOverview')) {
+      overviewRequests.push(variables.jobId)
+      return json({ data: { levelOverview: overviewOf(inProgress(), 'v1') } })
+    }
+    if (query.includes('jobReuse')) return json({ data: { jobReuse: [] } })
     if (query.includes('jobWorkflows')) return json({ data: { jobWorkflows: ['probe', 'sweep'] } })
     if (query.includes('jobSummaries')) {
       return json({ data: { jobSummaries: { items: getJobs().filter((job) => variables.workflow === null || job.workflowName === variables.workflow), next: null } } })
@@ -101,7 +111,7 @@ async function openPicker({ local = true, history = HISTORY, getJobs = () => JOB
   await act(async () => host.querySelector<HTMLElement>('[aria-label="Choose job"]')!.click())
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
   const row = (id: string) => document.querySelector<HTMLElement>(`[data-jobs] [data-job-id="${id}"]`)!
-  return { root, onSelect, requests, summaryRequests, row, viewport }
+  return { root, onSelect, requests, summaryRequests, overviewRequests, row, viewport }
 }
 
 /** jsdom has no layout: initially the first twenty rendered rows are near the viewport. */
@@ -171,6 +181,31 @@ const branchButtons = () => [...document.querySelectorAll<HTMLElement>('[aria-la
 const branchNames = () => branchButtons().map((each) => each.textContent)
 const branchButton = (name: string) => branchButtons().find((each) => each.textContent === name)
 
+it.each([
+  ['MacIntel', { metaKey: true }],
+  ['Win32', { ctrlKey: true }],
+] as const)('opens and focuses job search with the platform shortcut on %s', async (platform, modifier) => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform)
+  const { root } = await openPicker()
+  await key(searchBox(), 'Escape')
+  expect(searchBox()).toBeNull()
+
+  const pressJ = (options: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true, ...options })
+    return act(async () => document.activeElement!.dispatchEvent(event))
+  }
+  for (const options of [{}, { ...modifier, shiftKey: true }, { ...modifier, altKey: true }]) {
+    expect(await pressJ(options)).toBe(true)
+  }
+  expect(searchBox()).toBeNull()
+  expect(await pressJ(modifier)).toBe(false)
+  const search = searchBox()
+  expect(document.activeElement).toBe(search)
+  expect(await pressJ(modifier)).toBe(false)
+  expect(searchBox()).toBe(search)
+  await act(async () => root.unmount())
+})
+
 it('previews the job the pointer rests on, following it from job to job, and opens a job on a click', async () => {
   const { root, onSelect, row } = await openPicker()
   const preview = () => document.querySelector('[role="region"][aria-label="Preview"]')
@@ -183,8 +218,9 @@ it('previews the job the pointer rests on, following it from job to job, and ope
   expect(document.body.textContent).toContain('Launched at c0ffee1 · Other work')
   // A succeeded job's state is a job's, not a step's: the preview goes on to read its workflow.
   expect(document.body.textContent).not.toContain('unknown invocation or step state')
-  // Once open, the preview moves with the pointer at once.
+  // Once open, the preview moves to the job the pointer rests on next.
   await pointAt(row('job-old'), 10, 40)
+  await wait(PREVIEW_SWITCH_DELAY + 50)
   expect(row('job-old').getAttribute('aria-selected')).toBe('true')
   expect(document.body.textContent).not.toContain('Launched at')
   // A commit's line is no row to preview: the preview stays on the job.
@@ -195,6 +231,40 @@ it('previews the job the pointer rests on, following it from job to job, and ope
   expect(onSelect).not.toHaveBeenCalled()
   await act(async () => row('job-old').click())
   expect(onSelect).toHaveBeenCalledWith('job-old', expect.objectContaining({ id: 'job-old' }))
+  await act(async () => root.unmount())
+})
+
+it('moves an open preview to the job the pointer rests on, and at once to a job read before', async () => {
+  // jsdom lays nothing out, so has nothing to scroll.
+  Element.prototype.scrollIntoView = vi.fn()
+  const { root, row, overviewRequests } = await openPicker()
+  vi.useFakeTimers()
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const previewed = () => document.querySelector('[data-jobs] [aria-selected="true"]')?.getAttribute('data-job-id')
+  const flowchart = () => document.querySelector('[aria-label="Preview"] [aria-label="The job\'s steps"]')
+  await pointAt(row('job-new'), 10, 10)
+  await advance(PREVIEW_DELAY)
+  expect(previewed()).toBe('job-new')
+  expect(flowchart()).not.toBeNull()
+  // A job the pointer crosses on its way to another neither shows nor reads its preview.
+  await pointAt(row('job-old'), 10, 40)
+  await advance(PREVIEW_SWITCH_DELAY - 20)
+  await pointAt(row('job-side'), 10, 70)
+  await advance(PREVIEW_SWITCH_DELAY - 20)
+  expect(previewed()).toBe('job-new')
+  await advance(20)
+  expect(previewed()).toBe('job-side')
+  expect(overviewRequests).toEqual(['job-new', 'job-side'])
+  // A job whose preview was read before shows it at once.
+  await pointAt(row('job-new'), 10, 10)
+  expect(previewed()).toBe('job-new')
+  expect(flowchart()).not.toBeNull()
+  // A key previews at once, and the pointer resting on another job since does not replace it.
+  await pointAt(row('job-old'), 10, 40)
+  await key(row('job-new'), 'k')
+  expect(previewed()).toBe('job-side')
+  await advance(PREVIEW_SWITCH_DELAY + 50)
+  expect(previewed()).toBe('job-side')
   await act(async () => root.unmount())
 })
 

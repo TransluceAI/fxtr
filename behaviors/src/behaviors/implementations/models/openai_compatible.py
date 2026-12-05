@@ -11,11 +11,12 @@ own request shaping and typed chunk parsing are bypassed (its base client ``post
 raw-response header returns the untouched ``httpx2.Response``), and its retries are off per request
 (retry policy belongs to the caller, see ``generate_with_retries``).
 
-Requests always stream; ``generate`` is ``generate_with_events`` with no callback. Failures are
-returned as ``ModelCallFailure`` data, never raised. Rendering and parsing rules (reasoning echo
-field, cache-control forwarding, the output-token parameter name, the codec's ``variant``) are
-documented on the codec (``behaviors.implementations.dialects.openai_chat_completions``); the
-OpenRouter variant has its own convenience class, ``OpenRouterAPI`` (``.openrouter``).
+Requests stream, except from ``generate`` on an instance built with ``stream_in_generate=False``,
+which asks for one whole response. Failures are returned as ``ModelCallFailure`` data, never raised.
+Rendering and parsing rules (reasoning echo field, cache-control forwarding, the output-token
+parameter name, the codec's ``variant``) are documented on the codec
+(``behaviors.implementations.dialects.openai_chat_completions``); the OpenRouter variant has its own
+convenience class, ``OpenRouterAPI`` (``.openrouter``).
 """
 
 from typing import Any
@@ -61,7 +62,12 @@ class OpenAICompatibleAPI:
     ``extra_body`` filled into every request where it leaves the key absent (e.g. OpenRouter
     provider routing), whether to forward prompt-cache breakpoints, which parameter name carries
     the output-token limit, which assistant-message field carries echoed literal reasoning, and
-    the wire ``variant`` (see the codec module).
+    the wire ``variant`` (see the codec module); and ``stream_in_generate``.
+
+    ``stream_in_generate`` sets whether ``generate`` receives the model's response as a stream.
+    A stream costs more CPU per call, because each event arrives in its own network read. A plain
+    request waits for the whole response under one read timeout (600 s by default in the SDK
+    client), so a long call can time out. ``generate_with_events`` always streams.
     """
 
     def __init__(
@@ -77,6 +83,7 @@ class OpenAICompatibleAPI:
         max_tokens_param: MaxTokensParam = "max_tokens",
         reasoning_echo_field: ReasoningEchoField | None = "reasoning_content",
         variant: ChatCompletionsVariant = "standard",
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
@@ -89,6 +96,7 @@ class OpenAICompatibleAPI:
         ):
             raise ValueError("pass either a codec or the codec's options, not both")
         self._model = model
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
         require_supported_client(self._client, AsyncOpenAI)
@@ -120,7 +128,7 @@ class OpenAICompatibleAPI:
     async def generate(self, request: ModelRequest) -> ModelResponse | ModelCallFailure:
         """See `ModelAPI.generate`. The request's `adaptation_policy` decides what adapting it to
         the dialect may change."""
-        return await self.generate_with_events(request, _noop_callback)
+        return await self._call(request, _noop_callback, streaming=self._stream_in_generate)
 
     async def generate_with_events(
         self,
@@ -128,6 +136,11 @@ class OpenAICompatibleAPI:
         callback: StreamEventCallback,
     ) -> ModelResponse | ModelCallFailure:
         """See `StreamingModelAPI.generate_with_events`."""
+        return await self._call(request, callback, streaming=True)
+
+    async def _call(
+        self, request: ModelRequest, callback: StreamEventCallback, *, streaming: bool
+    ) -> ModelResponse | ModelCallFailure:
         return await call_and_decode(
             self._client,
             codec=self._codec,
@@ -135,6 +148,7 @@ class OpenAICompatibleAPI:
             request=request,
             options_type=ModelEndpointOptions,
             callback=callback,
+            streaming=streaming,
             relative_path=sdk_relative_path,
         )
 
@@ -157,9 +171,11 @@ class OpenAICompatibleProvider:
         max_tokens_param: MaxTokensParam = "max_tokens",
         reasoning_echo_field: ReasoningEchoField | None = "reasoning_content",
         variant: ChatCompletionsVariant = "standard",
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
         require_supported_client(self._client, AsyncOpenAI)
@@ -189,6 +205,7 @@ class OpenAICompatibleProvider:
                 max_tokens_param=self._max_tokens_param,
                 reasoning_echo_field=self._reasoning_echo_field,
                 variant=self._variant,
+                stream_in_generate=self._stream_in_generate,
             )
             self._apis[model_id] = api
         return api

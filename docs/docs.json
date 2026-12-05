@@ -21,8 +21,24 @@
   },
   "redirects": [
     {
+      "source": "/behaviors/guides/docent-readings",
+      "destination": "/behaviors/guides/conversation-records#converting-to-docent"
+    },
+    {
       "source": "/fxtr/quickstart",
       "destination": "/fxtr/installation"
+    },
+    {
+      "source": "/fxtr/guides/pushing-and-pulling-jobs",
+      "destination": "/fxtr/guides/sharing-jobs"
+    },
+    {
+      "source": "/fxtr/concepts/arrays-and-parallel-computations",
+      "destination": "/fxtr/concepts/arrays-and-mapping"
+    },
+    {
+      "source": "/fxtr/concepts/visualization-and-custom-renderers",
+      "destination": "/fxtr/concepts/custom-renderers"
     },
     {
       "source": "/fxtr/introduction",
@@ -42,11 +58,11 @@
     },
     {
       "source": "/fxtr/concepts/arrays",
-      "destination": "/fxtr/concepts/arrays-and-parallel-computations"
+      "destination": "/fxtr/concepts/arrays-and-mapping"
     },
     {
       "source": "/fxtr/concepts/mapping",
-      "destination": "/fxtr/concepts/arrays-and-parallel-computations"
+      "destination": "/fxtr/concepts/arrays-and-mapping"
     },
     {
       "source": "/fxtr/concepts/caching",
@@ -87,19 +103,34 @@
             "group": "Concepts",
             "pages": [
               "fxtr/concepts/overview",
-              "fxtr/concepts/workflows-and-steps",
-              "fxtr/concepts/arrays-and-parallel-computations",
-              "fxtr/concepts/entities-and-custom-types",
-              "fxtr/concepts/managing-the-step-cache",
-              "fxtr/concepts/visualization-and-custom-renderers"
+              {
+                "group": "Writing experiments",
+                "expanded": true,
+                "pages": [
+                  "fxtr/concepts/workflows-and-steps",
+                  "fxtr/concepts/arrays-and-mapping",
+                  "fxtr/concepts/entities-and-custom-types",
+                  "fxtr/concepts/custom-renderers"
+                ]
+              },
+              {
+                "group": "Experiment data",
+                "expanded": true,
+                "pages": [
+                  "fxtr/concepts/job-records",
+                  "fxtr/concepts/managing-the-step-cache"
+                ]
+              }
             ]
           },
           {
             "group": "Guides",
             "pages": [
               "fxtr/guides/running-and-viewing-jobs",
+              "fxtr/guides/sharing-jobs",
+              "fxtr/guides/working-with-collaborators",
               "fxtr/guides/importing-external-datasets",
-              "fxtr/guides/pushing-and-pulling-jobs"
+              "fxtr/guides/asking-an-agent-about-a-job"
             ]
           },
           {

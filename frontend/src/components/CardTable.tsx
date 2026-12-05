@@ -7,7 +7,7 @@ import { useDebouncedInput } from '../lib/debounce'
 import { useDismiss } from '../lib/dismiss'
 import { levelDimList, nodeDim, useDimCount, withoutDim } from '../lib/keyLists'
 import { useLevelState } from '../lib/levelState'
-import { invocationTarget, nodeBase, nodeLocation, nodeTarget } from '../lib/linkBase'
+import { invocationTarget, nodeBase, nodeTarget } from '../lib/linkBase'
 import { dragLink, useEntityOpener } from '../lib/openEntity'
 import { useLevelOpener } from '../lib/openLevel'
 import { keyColumnKey } from '../model/schema'
@@ -19,6 +19,7 @@ import { shownPage } from './PagedTable'
 import { RetryLine } from './Status'
 import { Pagination, adjacentOffset } from './Pagination'
 import { TablePanel, type RowInvocation } from './TablePanel'
+import { useWorkflowTraceColumn } from './WorkflowTraceColumn'
 import { LinkBase } from 'fxtr-view'
 import { cx } from '../lib/cx'
 import styles from './CardTable.module.css'
@@ -66,6 +67,10 @@ interface Props {
  * it shows), and clicking one with the primary modifier held slices the level at its keys. A failed invocation's row
  * has its error across the state and value columns (`TablePanel`). The card's failed count lists
  * the failed invocations alone (`CardTableState.failedOnly`).
+ *
+ * A mapped workflow's rows, in either table, lead with a button showing the level of the
+ * invocation the row stands for or was produced by in the trace (`WorkflowTraceColumn`), as
+ * double-clicking any workflow's row does; disabled before that invocation has started.
  *
  * The key columns' headers are the node's slice control: each names its dim and how many values
  * it has, and below that the value the level has picked for it, or while none is the dim's kind
@@ -152,8 +157,9 @@ function CardRows({ step, matching, onPick }: Props) {
   // node's panel at the row.
   const rowTarget = (row: TableRow) => step.browse && step.method !== null
     ? invocationTarget(levelPath, step, rowKey(row, dims)) : nodeTarget(levelPath, step, rowKey(row, dims))
-  const rowInvocation: RowInvocation | undefined = !step.browse ? undefined
-    : listsInvocations ? { of: (row) => row.invocation } : { of: rowInvocations, failed: true }
+  const invocationOf: RowInvocation['of'] = listsInvocations ? (row) => row.invocation : rowInvocations
+  const rowInvocation: RowInvocation | undefined = step.browse
+    ? { of: invocationOf, failed: !listsInvocations } : undefined
   const selectRow = (id: string) => {
     const row = rowById(id)
     if (listsInvocations) {
@@ -165,12 +171,16 @@ function CardRows({ step, matching, onPick }: Props) {
     onPick?.()
   }
 
-  // A child workflow's invocation row, double-clicked, shows that invocation's level in the trace.
+  // A child workflow's row shows the level of its invocation (the one it stands for, or the one
+  // that produced it) in the trace when double-clicked, and leads with a button doing so.
   const levelOpener = useLevelOpener()
-  const openRowLevel = listsInvocations && step.kind === 'workflow' && levelOpener ? (id: string) => {
-    const child = rowById(id).invocation?.childPathname
-    if (child) levelOpener.open(child)
+  const opensLevels = step.kind === 'workflow' && levelOpener !== null
+  const openRowLevel = opensLevels ? (id: string) => {
+    const pathname = invocationOf(rowById(id))?.childPathname
+    if (pathname) levelOpener.open(pathname)
   } : undefined
+  const leadingColumn = useWorkflowTraceColumn({ rows, name: step.name, invocationOf,
+    open: opensLevels ? levelOpener.open : null })
 
   // A row drags what clicking it opens.
   const dragRow = (id: string, event: React.DragEvent) => {
@@ -225,15 +235,16 @@ function CardRows({ step, matching, onPick }: Props) {
   }, [open])
 
   return (
-    <div className={styles.cardTable} ref={rootRef} data-values-open={open ? (layout?.full ? 'full' : 'left') : undefined}>
+    <div className={styles.cardTable} ref={rootRef} data-values-open={open ? valuesCorners(layout) : undefined}>
       {!!page.error && <RetryLine error={page.error} onRetry={page.reload} className={styles.error} />}
       <div className="paged-table" aria-busy={loading || page.refreshing}>
-        <LinkBase base={nodeBase(nodeLocation(levelPath, step.name))}>
+        <LinkBase base={nodeBase(levelPath, step)}>
         <TablePanel
           table={table}
           gridColumns
           linkCells
           rowInvocation={rowInvocation}
+          leadingColumn={leadingColumn}
           rowShown={listsInvocations ? (row) => !!row.invocation && invocationShown(row.invocation)
             : (row) => linkState(rowTarget(row)).open}
           onSelectRow={selectRow}
@@ -295,14 +306,26 @@ function CardRows({ step, matching, onPick }: Props) {
 
 /** Where the value columns go, in the table's box: the foot of the header row; the span of the key
  *  columns' headers on screen (the table scrolls sideways under a fixed box), which the value
- *  columns cover and no more; whether that span is the table's whole width; and each key column's
- *  header's left edge and width. */
+ *  columns cover and no more; whether that span reaches the table's right edge; and each key
+ *  column's header's left edge and width. */
 interface ValuesLayout {
   top: number
   left: number
   width: number
-  full: boolean
+  reachesRight: boolean
   columns: ReadonlyMap<string, { left: number; width: number }>
+}
+
+/**
+ * The card's bottom corners the open values meet, which the card squares (its `data-values-open`):
+ * `left` and `right`, separated by a space, or `inner` for neither. They meet the left corner
+ * unless a leading column (a mapped workflow's buttons) keeps them off it. Until the layout is
+ * measured, the left.
+ */
+function valuesCorners(layout: ValuesLayout | null): string {
+  if (!layout) return 'left'
+  const corners = [layout.left < 0.5 ? 'left' : null, layout.reachesRight ? 'right' : null].filter((corner) => corner !== null)
+  return corners.length > 0 ? corners.join(' ') : 'inner'
 }
 
 function valuesLayout(root: HTMLElement, head: HTMLElement): ValuesLayout {
@@ -317,7 +340,7 @@ function valuesLayout(root: HTMLElement, head: HTMLElement): ValuesLayout {
   const left = Math.max(0, Math.min(...spans.map((span) => span.left)))
   const right = Math.min(box.width, Math.max(...spans.map((span) => span.left + span.width)))
   return { top: head.getBoundingClientRect().bottom - box.top, left, width: Math.max(0, right - left),
-    full: right >= box.width - 0.5, columns }
+    reachesRight: right >= box.width - 0.5, columns }
 }
 
 /** A row's value of each dim it has (an invocation's row has only its invocation's). */

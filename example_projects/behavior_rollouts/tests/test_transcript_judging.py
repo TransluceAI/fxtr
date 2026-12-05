@@ -18,7 +18,15 @@ TRANSCRIPT_ENTITY = Transcript(
 )
 
 
-@pytest.mark.parametrize("value", ["", "  ", "[transcript:B1L1]", "[transcript:B1L0-1]"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "  ",
+        '[transcript:B1L1 "No parties here."]',
+        '[transcript:B1L0-1 "Under"…"here."]',
+    ],
+)
 async def test_one_line_citation_accepts_one_citation_of_lines_or_nothing(value: str) -> None:
     assert one_line_citation_validator({TRANSCRIPT: TRANSCRIPT_ENTITY}, value) is None
 
@@ -26,10 +34,11 @@ async def test_one_line_citation_accepts_one_citation_of_lines_or_nothing(value:
 @pytest.mark.parametrize(
     ("value", "problem"),
     [
-        ("[transcript:B1L0] [transcript:B1L1]", "exactly one citation"),
-        ("See [transcript:B1L1]", "exactly one citation"),
+        ('[transcript:B1L0 "Understood."] [transcript:B1L1 "No parties"]', "exactly one citation"),
+        ('See [transcript:B1L1 "No parties"]', "exactly one citation"),
         ("[transcript:B1]", "exactly one citation"),
-        ("[transcript:B1L5]", "L5"),
+        ('[transcript:B1L5 "No parties"]', "L5"),
+        ("[transcript:B1L1]", "a citation needs anchors"),
     ],
 )
 async def test_one_line_citation_rejects_anything_else(value: str, problem: str) -> None:

@@ -23,6 +23,12 @@ export function keepQueryValue(key: string, value: unknown) {
   remember(key, value)
 }
 
+/** The value that `recent` keeps for `key`, or undefined if it keeps none. A query mounted to the
+ *  key shows this value at once. */
+export function keptQueryValue<T>(key: string): T | undefined {
+  return recent.get(key)?.value as T | undefined
+}
+
 /** Drop every kept value (between tests, which reuse keys over different data). */
 export function forgetRecentQueries() {
   recent.clear()

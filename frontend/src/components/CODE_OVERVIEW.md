@@ -12,12 +12,14 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   focus requirements, showing only the current platform’s modifier; keep its entries aligned
   with the controls that implement them. `lib/keyboard.ts` owns modifier matching and labels.
   The modal contains keyboard focus and events while open, then restores the previous focus.
-  `test/keyboardShortcuts.test.tsx` covers global access, dismissal, and context isolation.
+  `test/keyboardShortcuts.test.tsx` covers global access, dismissal, and context isolation. The
+  panel keys it lists (`[`, `]`, Escape twice) are in the parent overview's detail view section.
 - **A job** (chosen in the picker above the minimap; the selection is kept in the URL hash) is one
   request to run a root workflow. An **invocation** is one call of a step or a workflow within a
   job. The root workflow's invocation is the first **level**.
-- **The job picker** (`JobPicker`) is the current job's name; it opens a popover of the jobs, and
-  beside them, once the pointer rests on a job, a preview of it. A search box and a `By commit` |
+- **The job picker** (`JobPicker`) opens from the current job's name or with Command+J on Mac
+  or Ctrl+J on Windows/Linux. It focuses the job search and shows a preview beside the list
+  once the pointer rests on a job. A search box and a `By commit` |
   `Recent` | `Starred` switch (kept in `localStorage`) head the left side. The search box
   (`JobSearch`) also narrows the jobs to one of the project's workflows (`jobWorkflows`): clicking
   it or typing in it lists the workflows matching what is typed, and the one chosen shows in the
@@ -51,7 +53,7 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
     saved stars whose jobs are absent from this database are counted as unavailable. Saving a
     star or name, or removing a star, reports failures with a toast and rereads the saved stars.
 
-  A backend with no commit view (no git repository, a hosted viewer) has no `By commit` tab, and
+  A backend with no commit view (no git repository, or a hub reader who may not learn it) has no `By commit` tab, and
   one that keeps no starred jobs no stars and no `Starred` tab; with one tab left there is no
   switch.
 
@@ -78,11 +80,16 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   Recent already gets summaries in its pages; Starred loads its saved
   ids only while that tab is shown, since it needs their summaries to name and filter the rows.
 
-  The preview is hidden until the pointer rests on a job for `PREVIEW_DELAY`; it then follows the
-  pointer onto each job at once (blank while a job's summary loads, never showing an earlier
-  job; a commit's line leaves it as it is), and hides when the pointer leaves the picker (`useHoverPreview` in `JobPicker.tsx`). The
+  The preview is hidden until the pointer rests on a job for `PREVIEW_DELAY`; it then moves to each
+  job the pointer rests on for `PREVIEW_SWITCH_DELAY` (blank while a job's summary loads, never
+  showing an earlier job; a commit's line leaves it as it is), and hides when the pointer leaves
+  the picker (`useHoverPreview` in `JobPicker.tsx`). So a pointer crossing many jobs starts no
+  read for them. The exception is a job whose prepared flowchart `useQuery` keeps
+  (`previewIsCached` in `JobPreview.tsx`): the preview moves to it at once, and refreshes it with
+  a read that stops when the preview moves on. The
   up and down arrows (and j and k outside a text box) preview and focus the job above or below,
-  skipping commits, and Space previews the focused row. The list's width is fixed, so the
+  skipping commits, and Space previews the focused row; a key previews at once, and cancels the
+  job the pointer waits on. The list's width is fixed, so the
   preview opening never moves its rows: the popover grows rightward. A window narrower than
   `PREVIEW_MIN_WIDTH` shows no preview. The job the page shows is filled blue, and the row previewed grey; the menu's
   trigger shows a history icon when a newer job of its workflow exists (`latest`). A commit's
@@ -91,7 +98,10 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   The view switch sits last in the controls, so the filters button growing never moves it. The preview (`JobPreview`) has
   nothing to click but its flowchart (opening, starring, and naming a job are the list's): the
   job's id and its time, each on a line of its own, its state on a line of its own after its glyph (a check once it succeeded; `Failed in <step>` for a failed job), the root workflow's run nodes drawn small and without text (`compactLayout`: the flowchart's
-  layout with every card at its smallest, scaled across and given short rows). Steps that read
+  layout with every card at its smallest, scaled across and given short rows). `prepareFlow` lays
+  it out with each read, so `useQuery` keeps the layout with the job's level, and a later read
+  keeps it while the steps that ran have the same shape (`layoutShape`, which `Flowchart` uses
+  too). Steps that read
   nothing go in the row above their consumers (`layoutLevel`'s `sideInputs: false`), so every
   edge runs downward. A card is red when any of the step failed, dark when the job ran some of
   it, and blank (transparent, with a faint outline) when it ran none of it (all reused, or never reached); an edge to or from a blank
@@ -99,7 +109,10 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   it opens the job at that step, through a link naming the job and the step's card. The preview
   reads the root overview through the live store (`api/live.ts`'s `readOverview`), revalidating
   existing entries and publishing the result there, so the job's view, opened from the preview,
-  finds it loaded. Below the flowchart (so the flowchart is in the
+  finds it loaded. A small, muted spinner marks the diagram area until its first read is ready;
+  a cached preview shows its flowchart immediately. The read stops when the preview moves on
+  (the parent overview's "Demand
+  loading and live jobs" says how a shared first load runs on). Below the flowchart (so the flowchart is in the
   same place for every job), under `Inputs changed since the previous job`, is a chip for each
   input given a different array than in the previous job of its workflow (`changedInputs`; with
   the value for a short single value).
@@ -107,7 +120,10 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   pathname, state, timing, attempt count and error, then one card per node that was registered or
   run: `input` and `source_array` nodes are `source` cards, `run_step` nodes `step` cards, and
   `run_child_workflow` nodes `workflow` cards. A card shows its function's code docs, then its args
-  below them. Derived nodes (`combine`, `stack`, `query`) have
+  below them. A workflow is a card that can be gone inside: its rows, called once or mapped, lead
+  with a button showing their invocation's level in the trace (`OPEN_LEVEL_ICON`; below).
+  Its minimap row ends in the workflow icon, as a step's ends in the step icon. Derived nodes
+  (`combine`, `stack`, `query`) have
   no stored value and are not cards: they appear inside the **args** of the runs that read them,
   as the expression that built the argument (`combine({a: …, b: …})`; a query node, whose plan is
   stored encoded, as `query(<its inputs>)`), with a chip for each card referenced, listing that card's dims in neutral text (a chip short of
@@ -125,13 +141,15 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   takes: neither selecting nor hovering a card outlines it. A card with no function and no arguments (a registered array) omits the docs/args block.
 - **The return card** closes the level: `returned` followed by the expression the workflow
   returned, whose chips select the cards they name. When a derived node was returned, no card holds
-  its value, so the return card's head has an `open` button opening its panel. Until the level has
-  a result the card says why (`pendingReason`): the body is running; it returned and the level
+  its value, so the return card's head has an `open` button opening its panel. Its table's rows
+  open the workflow's output at the row's keys; entity chips open the field in that output
+  (`lib/linkBase.ts`'s `outputHome` places the return table, `RETURN_ID`, on the workflow).
+  Until the level has a result the card says why (`pendingReason`): the body is running; it returned and the level
   waits on nodes still being computed, or is finishing; or, once nothing in the level is live, the
   invocation did not return, with its state.
 - **A run's invocations** are the calls a run node makes: one for each key of the dims it maps
   over, repeated for each replica key (`replicas=`; see
-  `docs/fxtr/concepts/arrays-and-parallel-computations.mdx`). The code calls each one a
+  `docs/fxtr/concepts/arrays-and-mapping.mdx`). The code calls each one a
   **spawn** (`Spawn` in fxtr-view). The **slice** is
   one per level: the value picked for each dim sliced on, keyed by dim name (`lib/levelState.ts`),
   named after fxtr's `Array.sel` (the slice at the given dim values, with those dims removed).
@@ -144,7 +162,8 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   registered array, the return card's derived value), under its args (`CardTableState.mode`). A
   run whose invocations each produce one row lists its invocations, whose table holds those rows'
   values too. A run whose invocations produce several rows each has a segmented control
-  (`invocations` | `data`, `data` to begin with) choosing what, floating just above the table's top
+  (`invocations` | `data`, `data` to begin with; for a workflow, `invocations` while its run has
+  work left and `data` once it is done, until the reader chooses one, `modePicked`) choosing what, floating just above the table's top
   edge at its right, in front of the args rather than in a row of its own. It has a mode chosen
   exactly while the table is shown (the chevron badge below): choosing the mode shown hides the
   table, and choosing any mode while it is hidden shows it in that mode. A node that was not run
@@ -173,8 +192,7 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
     sorts and every column but the keys filters, as in the data table, over every invocation in
     the slice (the server's work), with filters and an order of the invocations' own
     (`CardTableState.invocationFilters`, `invocationSort`); an invocation with no value sorts last.
-    Clicking a row opens the invocation's panel, and the row is lit while the panel shows it;
-    double-clicking a child workflow's row shows that invocation's level in the trace. A
+    Clicking a row opens the invocation's panel, and the row is lit while the panel shows it. A
     failed invocation's row is its keys, then one light red stretch with dark red text across the
     rest of the row holding its error on one line (`InvocationFailure`, from the step's pin or the
     child's overview); it is left out when the value columns are sized.
@@ -203,6 +221,21 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   shown are the card's table state (`CardTableState` in `lib/levelState.ts`, read through
   `lib/cardTable.ts`'s `useCardTable`), kept per slice: another slice starts at its first pages
   with nothing picked, keeping the rest.
+  A child workflow's row, in either table, shows the level of the invocation it stands for or was
+  produced by in the trace when double-clicked. A workflow's rows also lead with a button doing
+  so, in a column of its own before the key columns (`WorkflowTraceColumn`, through
+  `TablePanel`'s `leadingColumn` slot): always drawn as a button, raised with a shadow while its
+  row is hovered, and disabled before the invocation has started. Clicking it opens nothing else. While the pointer is anywhere in a row's leading
+  cell (the cells meet, so moving down the column passes from row to row with no gap), or its
+  button has focus, a hover card opens at once above the button, leaving the row in sight:
+  **Open workflow trace** (**Workflow not started yet** before it has a level). Every row on the
+  page from that invocation has its button raised with the pointed one, however the table is
+  sorted, while the rows keep their colours; in `data`, where several rows can come from one
+  invocation, the card adds how many rows on this page come from it. The column tracks hover and
+  focus separately: hover takes precedence, and leaving the cell restores the focused preview.
+  Escape or an outside click dismisses the preview until the next enter or focus. Its cells read
+  interaction state through a store, so a hover does not re-render the grid. `CardTable` supplies
+  the same invocation lookup to this column, row status, and double-click navigation.
   The card's **failed count** lists the failed invocations alone (`failedOnly`), switching the card
   to `invocations`, and draws the count in inverted colours (red ground) until clicked again, which
   lists every invocation again; switching the card's mode clears it.
@@ -241,7 +274,12 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
   the failed-count picker), or for a pick made elsewhere (the slice panel, a panel) the first card
   whose top is on screen, or failing that the card across the top of the viewport. Each time a
   card or the level changes size the scroller is moved to put it back before the change is
-  painted; the hold ends when the trace is scrolled by hand, another pick is made, or after 10s.
+  painted; the hold ends when the trace is scrolled by hand, another card is held, or after 10s.
+  A jump to a card (a chip, the minimap, a link's card) holds that card too, at the jump's margin
+  below the top of the trace rather than where it is (`JobView`'s `jumpTo`): a level just shown is
+  jumped in before its cards' tables load, when a card near its end cannot be scrolled that far
+  up yet, and the cards on screen then grow, so the card is brought there as the trace grows
+  instead of being pushed down, or off screen.
 - **The slice panel** (`SliceDims`) floats at the top right of the trace (sticky as it scrolls;
   the level leaves room for it) and of the flowchart, not over a custom view: a button with a
   sliders icon saying `slice dims`, or `sliced on N dims` while the slice is on N dims, with an ×
@@ -269,9 +307,11 @@ system are in the parent overview, `frontend/CODE_OVERVIEW.md`.
 
   The step's other panels open from the rows of the step's table, and the panel with no key
   picked shows the step's full output.
-- **Breadcrumbs and views.** The breadcrumbs above the minimap list every level opened, root first, with the one on screen in a blue box. Clicking a
-  higher breadcrumb shows that level and keeps the deeper breadcrumbs for a quick return; they are
-  dropped when a different child is opened from above them, or when a breadcrumb is double-clicked.
+- **Breadcrumbs and views.** The breadcrumbs above the minimap list every level opened, root first, with the one on screen in a blue box. Each
+  level is indented a step further than the one it is inside, and starts with the arrow of going
+  inside a workflow (`OPEN_LEVEL_ICON`). Clicking a higher breadcrumb shows that level and keeps
+  the deeper breadcrumbs, faint, for a quick return; they are replaced when a different child is
+  opened from above them. Each level shown is an entry of the browser's history.
   The rows sit under a `trace` heading and take their own height; when the workflow on screen has
   invocation renderers of its own, they are listed right below the rows under a **custom views**
   heading. Choosing a renderer shows the whole invocation through it in place of the header and
@@ -387,7 +427,8 @@ components/
 │                        workflow's previous job, and its root workflow's steps drawn small with
 │                        what it ran and reused
 ├── LiveIndicator.tsx    under the picker: "reconnecting…" after a failed poll
-├── Minimap.tsx          breadcrumbs of levels, one row per card, the compact dependency graph,
+├── Minimap.tsx          breadcrumbs of levels, one row per card (a step's or a workflow's
+│                        ending in its kind icon), the compact dependency graph,
 │                        the viewport rectangle (fed by a ViewportStore the trace's scroller
 │                        writes, so scrolling re-renders only it), rows lit through the
 │                        spotlight store (so a hover re-renders only them), and the shared
@@ -421,15 +462,15 @@ components/
 │                        docstring and code chip (SourceDocs, when it has them), state,
 │                        ticking duration, a summary of its runs' states, error, what the
 │                        body is awaiting, and "jump to activity"
-├── StepCard.tsx         a card: kind, name, a run's status (RunStatus) and progress line, the
+├── StepCard.tsx         a card: kind, name, a run's status (RunStatus) and progress line, a
 │                        views button, the function with `-> <return
 │                        type>` (typeLabel, in full on hover), docs (SourceDocs), args
 │                        (ArgValue); then its table (CardTable), a run's mode switch
 │                        (invocations, data, keys) floating above it
 ├── RunStatus.tsx        a run's status at the right of its card head: its percentage, or a
-│                        word in its place, and failures or stopped invocations in
-│                        words (the failed count shows the failed invocations in its table);
-│                        the hover card
+│                        word in its place, the running count while work is active, and failures
+│                        or stopped invocations in words (the failed count filters the table to
+│                        failed invocations); the hover card
 ├── RunProgressCard.tsx  the hover card's body: the heartbeat, the legend
 │                        with each state's count beside rate, time left, last finish and
 │                        longest running, and a row per error type; or, once nothing is left
@@ -500,23 +541,30 @@ components/
 │                        and the address card
 ├── TablePanel.tsx       the sortable, filterable grid (a failed invocation's row: its keys,
 │                        then its error across the value columns; each row's invocation at its right end;
+│                        a fixed leading-column slot whose caller owns its cells and interactions;
 │                        j/k from the lit row or chip)
+├── WorkflowTraceColumn.tsx  a card's leading trace buttons: invocation groups, hover and focus,
+│                        dismissal, and the hover card; shares CardTable's invocation lookup
 ├── useColumnWidths.ts   its column widths: defaults from measured content, resizes, snap
 ├── ValueView.tsx        a cell at full size (CellTree, entity ids as EntityLinks), FieldList
 ├── StateGlyph.tsx       the run-state glyph (GlyphShape inside an SVG, StateGlyph inline,
 │                        QuietGlyphShape for SVGs outside the minimap), a run's progress
 │                        arc, and the running spinner
 ├── KindLabel.tsx        a node kind as its icon and word
-├── HoverPreview.tsx     every hover preview (entity chips, argument chips, a run's status):
+├── HoverPreview.tsx     every hover preview (entity chips, argument chips, a run's status, a
+│                        workflow row's open button):
 │                        the pointer passes through the card, so leaving the trigger closes it
 ├── ExperimentReadme.tsx the rail's experiment link and the panel that renders the project's
 │                        EXPERIMENT.md; both disappear when the project has none
 ├── ViewsNotice.tsx      the rail's note when the project's renderers did not load,
 │                        are being rebuilt or did not build, or were just updated; failures are
 │                        persistent alerts styled with the viewer's error colours
-├── ViewerSettings.tsx   bottom-left settings popover; theme, configured notice and optional details action
-├── ThemeToggle.tsx      within viewer settings: follow the system theme, or pick light or
-│                        dark
+├── ViewerSettings.tsx   the foot of the rail: a configured notice and details action (a hub
+│                        job's), then the auto-advance row (not in a viewer with no events)
+│                        and the theme row
+├── AutoAdvanceToggle.tsx the auto-advance row: on or off, and the rule for when a tab switches
+│                        to a launched job, shown on hover of its name
+├── ThemeToggle.tsx      the theme row: follow the system theme, or pick light or dark
 ├── Toasts.tsx           sonner's toaster in the top right corner, its toasts unstyled and
 │                        drawn as the viewer's floating cards (lib/launches.tsx and
 │                        lib/linkProblem.tsx raise them)

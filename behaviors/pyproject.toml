@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "behaviors"
-version = "0.0.1a6"
+version = "0.1.0a0"
 description = "Types, context policies, and chat model rollouts for behavioral experiments"
 requires-python = ">=3.12.4"
 license = "Apache-2.0"
@@ -12,9 +12,17 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "anyio>=4.14.0",
     "cattrs>=26.1.0",
-    "fxtr>=0.2.0a1,<0.3",
+    "fxtr>=0.4.0a0,<0.6",
     "pyyaml>=6",
 ]
+
+# What fxtr finds in behaviors (fxtr.project.citation_formats): its line citation format, under the
+# format's own name, and how to write its other entities as the text a judge reads.
+[project.entry-points."fxtr.entity_prompt_text"]
+behaviors = "behaviors.judging.defaults:DEFAULT_ENTITY_TO_PROMPT_TEXT"
+
+[project.entry-points."fxtr.citation_formats"]
+citations = "behaviors.judging.agent_run_evidence:AGENT_RUN_LINE_CITATION_FORMAT"
 
 [project.optional-dependencies]
 models = [
@@ -26,6 +34,20 @@ docent = [
     "docent-python>=0.1.74",
     "jsonschema>=4.18",
 ]
+# Deps for behaviors.rollouts.agents.modal_vm: Docker hosts in Modal VM sandboxes.
+modal = [
+    "modal>=1.6.4",
+]
+# Deps for behaviors.rollouts.agents.ec2: EC2 host leases and the `behaviors-ec2` CLI that sets up
+# an AWS account for them.
+ec2 = [
+    "boto3>=1.37",
+    "keyring>=25",
+    "typer>=0.15",
+]
+
+[project.scripts]
+behaviors-ec2 = "behaviors.rollouts.agents.ec2.cli:app"
 
 [tool.uv.sources]
 fxtr = { workspace = true }
@@ -37,6 +59,10 @@ include = ["src/behaviors", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
+    "docker_integration: spins up real local Docker containers; opt in with `pytest -m docker_integration`",
+    "modal_integration: creates real Modal VM sandboxes (needs a Modal token and bills the workspace); opt in with `pytest -m modal_integration`",
+    "ec2_integration: leases real EC2 instances (needs an installation and AWS credentials, and bills the account); opt in with `pytest -m ec2_integration`",
     "llm_integration: calls a real LLM provider (needs its API key); opt in with `pytest -m llm_integration`",
 ]
-addopts = '-m "not llm_integration"'
+# Default test selection
+addopts = '-m "not docker_integration and not llm_integration and not modal_integration and not ec2_integration"'

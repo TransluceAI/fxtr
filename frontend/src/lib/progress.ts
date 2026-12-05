@@ -104,6 +104,30 @@ export function countParts(counts: Counts): CountPart[] {
   return present.map((state) => ({ state, text: `${counts[state]} ${state}` }))
 }
 
+/** A run has work to do while any invocation is queued or running. */
+export function hasLiveInvocations(counts: Counts): boolean {
+  return counts.queued > 0 || counts.running > 0
+}
+
+/** Status text for the card and workflow panel. Separate parts let the card make failures a button. */
+export function runStatusParts(counts: Counts): { lead: string; running: string | null; failed: string | null; stopped: string | null } {
+  const finished = counts.done + counts.failed
+  // Above this share of finished invocations failing, say out of how many.
+  const failureShareShown = 0.25
+  return {
+    lead: counts.total === 0 ? 'waiting' : finished === counts.total ? 'done' : `${Math.floor(finishedFraction(counts) * 100)}%`,
+    running: hasLiveInvocations(counts) ? `${counts.running} running` : null,
+    failed: counts.failed === 0 ? null : counts.failed / finished > failureShareShown
+      ? `${counts.failed} of ${finished} failed` : `${counts.failed} failed`,
+    stopped: counts.stopped === 0 ? null : `${counts.stopped} stopped`,
+  }
+}
+
+/** A run's shared status text without the card's interactive controls. */
+export function runStatusWords(counts: Counts): string {
+  return Object.values(runStatusParts(counts)).filter((part) => part !== null).join(' · ')
+}
+
 export function describeCounts(counts: Counts): string {
   return countParts(counts)
     .map((part) => part.text)

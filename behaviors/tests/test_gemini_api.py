@@ -65,9 +65,9 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
     StreamRestart,
     StreamTextDelta,
     StreamToolUseInputDelta,
@@ -118,7 +118,9 @@ def _gemini(
 
 
 def _signed(text: str, signature: str, on: GeminiSignaturePlacement) -> ContentReasoning:
-    return ContentReasoning(text=text, form="summary", reasoning_state=_gemini(signature, on))
+    return ContentReasoning(
+        reasoning=None, summary=text or None, reasoning_state=_gemini(signature, on)
+    )
 
 
 def test_conforms_to_streaming_model_api() -> None:
@@ -403,12 +405,12 @@ def test_only_geminis_reasoning_state_and_unsigned_summaries_are_sent() -> None:
     # Adaptation removes a block whose state the codec rejects, and literal reasoning, which has
     # no Gemini form, recording each; an unsigned summary goes as a thought part.
     foreign = ContentReasoning(
-        text="hm",
-        form="summary",
+        reasoning=None,
+        summary="hm",
         reasoning_state=DynamicData.from_tagged(AnthropicSignature(signature="EqQBCkYIBRgC")),
     )
-    unsigned = ContentReasoning(text="a summary", form="summary")
-    literal = ContentReasoning(text="raw thoughts", form="full")
+    unsigned = ContentReasoning(reasoning=None, summary="a summary")
+    literal = ContentReasoning(reasoning="raw thoughts", summary=None)
     request = _request(
         (AssistantMessage(content=(foreign, unsigned, literal, ContentText(text="hi"))),)
     )
@@ -467,6 +469,61 @@ def _decode(*frames: bytes) -> tuple[list[StreamEvent], GeminiSseDecoder, Any]:
     return events, decoder, decoder.finish()
 
 
+def _assert_alike(
+    streamed: ModelResponse | ModelCallFailure, whole: ModelResponse | ModelCallFailure
+) -> None:
+    """The same outcome: an equal response, or a failure of the same category."""
+    if isinstance(streamed, ModelCallFailure):
+        assert isinstance(whole, ModelCallFailure)
+        assert whole.category == streamed.category
+    else:
+        assert whole == streamed
+
+
+def _hello_stream(finish_reason: str) -> list[bytes]:
+    return [
+        _frame([{"text": "Hel"}]),
+        _frame(
+            [{"text": "lo"}], finishReason=finish_reason, usageMetadata=_USAGE, responseId="r-1"
+        ),
+    ]
+
+
+def _hello_response(finish_reason: str) -> dict[str, Any]:
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "Hello"}]},
+                "finishReason": finish_reason,
+                "index": 0,
+            }
+        ],
+        "modelVersion": "gemini-test",
+        "usageMetadata": _USAGE,
+        "responseId": "r-1",
+    }
+
+
+_UNAVAILABLE = {
+    "error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}
+}
+
+# Each outcome as a stream and as the whole response body that the same call returns unstreamed.
+_OUTCOMES: dict[str, tuple[list[bytes], dict[str, Any]]] = {
+    **{
+        finish: (_hello_stream(finish), _hello_response(finish))
+        for finish in ("STOP", "MAX_TOKENS", "SAFETY")
+    },
+    "error": ([f"data: {json.dumps(_UNAVAILABLE)}\r\n\r\n".encode()], _UNAVAILABLE),
+}
+
+
+@pytest.mark.parametrize("outcome", sorted(_OUTCOMES))
+def test_each_outcome_decodes_alike_streamed_and_whole(outcome: str) -> None:
+    frames, whole = _OUTCOMES[outcome]
+    _assert_alike(_decode(*frames)[2], decode_gemini_response(json.dumps(whole).encode()))
+
+
 def test_a_stream_relays_deltas_and_assembles_the_response() -> None:
     events, decoder, result = _decode(*_STREAM)
     assert decoder.complete()
@@ -474,7 +531,7 @@ def test_a_stream_relays_deltas_and_assembles_the_response() -> None:
     (message,) = result.output
     assert isinstance(message, AssistantMessage)
     reasoning, text, signed, call = message.content
-    assert reasoning == ContentReasoning(text="Thinking about Paris.", form="summary")
+    assert reasoning == ContentReasoning(reasoning=None, summary="Thinking about Paris.")
     assert text == ContentText(text="Let me check.")
     # A decoder given no model records the model the response names.
     assert signed == _signed("", "sig", "next")
@@ -487,12 +544,12 @@ def test_a_stream_relays_deltas_and_assembles_the_response() -> None:
     assert (result.usage.output_tokens, result.usage.reasoning_output_tokens) == (80, 50)
     # The events carry the same call id as the assembled response, signature first.
     assert events == [
-        StreamReasoningStart(form="summary"),
-        StreamReasoningDelta(text="Thinking about "),
-        StreamReasoningDelta(text="Paris."),
+        StreamReasoningStart(),
+        StreamReasoningSummaryDelta(text="Thinking about "),
+        StreamReasoningSummaryDelta(text="Paris."),
         StreamTextDelta(text="Let me "),
         StreamTextDelta(text="check."),
-        StreamReasoningStart(form="summary"),
+        StreamReasoningStart(),
         StreamReasoningState(state=_gemini("sig", "next")),
         StreamToolUseStart(index=0, id=call.id, name="get_weather"),
         StreamToolUseInputDelta(index=0, partial_json='{"city": "Paris"}'),
@@ -507,7 +564,7 @@ def test_signatures_are_recorded_for_the_requested_model_not_the_version_served(
     assert isinstance(result, ModelResponse)
     (signed, _call) = result.output[0].content
     assert signed == ContentReasoning(
-        text="", form="summary", reasoning_state=_gemini("sig", "next", model="gemini-3-pro")
+        reasoning=None, summary=None, reasoning_state=_gemini("sig", "next", model="gemini-3-pro")
     )
 
 
@@ -640,8 +697,10 @@ class _Upstream:
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handler)),
         )
 
-    def api(self) -> GeminiGenerateContentAPI:
-        return GeminiGenerateContentAPI("gemini-test", client=self.client())
+    def api(self, stream_in_generate: bool = True) -> GeminiGenerateContentAPI:
+        return GeminiGenerateContentAPI(
+            "gemini-test", client=self.client(), stream_in_generate=stream_in_generate
+        )
 
 
 def _ok() -> httpx2.Response:
@@ -672,6 +731,45 @@ async def test_transport_sends_the_encoded_body_and_decodes_the_stream() -> None
     assert json.loads(request.content) == {
         "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
     }
+
+
+async def test_generate_without_streaming_decodes_one_whole_response() -> None:
+    whole = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thinking about Paris.", "thought": True},
+                        {"text": "Let me check."},
+                        {
+                            "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+                            "thoughtSignature": "sig",
+                        },
+                    ],
+                },
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "modelVersion": "gemini-test",
+        "usageMetadata": _USAGE,
+        "responseId": "resp-1",
+    }
+    upstream = _Upstream([httpx2.Response(200, json=whole)])
+    result = await upstream.api(stream_in_generate=False).generate(_request(_HI))
+    streamed = _decode(*_STREAM)[2]
+    assert isinstance(result, ModelResponse) and isinstance(streamed, ModelResponse)
+    # Gemini sends no call ids, so each decode makes its own.
+    *rest, call = streamed.output[0].content
+    assert isinstance(call, ContentToolUse) and isinstance(
+        result.output[0].content[-1], ContentToolUse
+    )
+    call = dataclasses.replace(call, id=result.output[0].content[-1].id)
+    message = dataclasses.replace(streamed.output[0], content=(*rest, call))
+    assert result == dataclasses.replace(streamed, output=(message,))
+    (request,) = upstream.seen
+    assert str(request.url) == "https://gemini.test/v1beta/models/gemini-test:generateContent"
 
 
 _UNSIGNED_400 = httpx2.Response(
@@ -908,7 +1006,7 @@ def test_another_gemini_models_signature_is_left_out() -> None:
     # A thought signature names the model it was issued for; another Gemini model rejects it.
     def history(issued_for: str) -> ModelRequest:
         thought = ContentReasoning(
-            text="hm", form="summary", reasoning_state=_gemini("sig", "next", model=issued_for)
+            reasoning=None, summary="hm", reasoning_state=_gemini("sig", "next", model=issued_for)
         )
         return _request((*_HI, AssistantMessage(content=(thought, ContentText(text="a")))))
 

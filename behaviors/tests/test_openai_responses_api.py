@@ -57,9 +57,9 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -265,10 +265,10 @@ def test_reasoning_state_of_another_kind_is_not_sent(state: TaggedDataclass) -> 
             AssistantMessage(
                 content=(
                     ContentReasoning(
-                        text="a", form="summary", reasoning_state=DynamicData.from_tagged(state)
+                        reasoning=None, summary="a", reasoning_state=DynamicData.from_tagged(state)
                     ),
                     ContentReasoning(
-                        text="b", form="summary", reasoning_state=_openai_state("rs_1", "enc")
+                        reasoning=None, summary="b", reasoning_state=_openai_state("rs_1", "enc")
                     ),
                     ContentText(text="done"),
                 )
@@ -355,7 +355,7 @@ def test_reasoning_item_without_an_id_round_trips_without_one() -> None:
     decoded = codec.decode_request("/v1/responses", (), json.dumps(body).encode())
     (assistant,) = [m for m in decoded.request.context if isinstance(m, AssistantMessage)]
     assert assistant.content[0] == ContentReasoning(
-        text="hm", form="summary", reasoning_state=_openai_state(None, "enc-blob")
+        reasoning=None, summary="hm", reasoning_state=_openai_state(None, "enc-blob")
     )
     encoded = codec.encode_request("gpt-subject", decoded.request, streaming=True)
     items = cast("list[dict[str, Any]]", encoded.body["input"])
@@ -460,15 +460,16 @@ def test_render_context_hoists_instructions_and_preserves_block_order() -> None:
                 AssistantMessage(
                     content=(
                         ContentReasoning(
-                            text="thought",
-                            form="summary",
+                            reasoning=None,
+                            summary="thought",
                             reasoning_state=_openai_state("rs_orig", "enc"),
                         ),
-                        ContentReasoning(text="unsigned", form="summary"),
-                        ContentReasoning(text="literal", form="full"),
+                        ContentReasoning(reasoning=None, summary="unsigned"),
+                        ContentReasoning(reasoning="literal", summary=None),
                         ContentReasoning(
-                            text="",
-                            form="redacted",
+                            reasoning=None,
+                            summary=None,
+                            redacted=True,
                             reasoning_state=DynamicData.from_tagged(
                                 AnthropicRedactedThinking(data="blob")
                             ),
@@ -513,14 +514,19 @@ def test_synthetic_reasoning_ids_are_unique_within_a_request() -> None:
             context=(
                 UserMessage(content=(ContentText(text="hi"),)),
                 AssistantMessage(
-                    content=(ContentReasoning(text="first", form="full"), ContentText(text="a"))
+                    content=(
+                        ContentReasoning(reasoning="first", summary=None),
+                        ContentText(text="a"),
+                    )
                 ),
                 UserMessage(content=(ContentText(text="more"),)),
                 AssistantMessage(
                     content=(
-                        ContentReasoning(text="second", form="full"),
+                        ContentReasoning(reasoning="second", summary=None),
                         ContentReasoning(
-                            text="", form="summary", reasoning_state=_openai_state(None, "blob")
+                            reasoning=None,
+                            summary=None,
+                            reasoning_state=_openai_state(None, "blob"),
                         ),
                     )
                 ),
@@ -752,8 +758,8 @@ _FULL_STREAM = (
 _FULL_EVENTS = [
     StreamToolUseStart(index=0, id="call_9", name="run"),
     StreamToolUseInputDelta(index=0, partial_json='{"x":2}'),
-    StreamReasoningStart(form="summary"),
-    StreamReasoningDelta(text="hm"),
+    StreamReasoningStart(),
+    StreamReasoningSummaryDelta(text="hm"),
     StreamReasoningState(state=_openai_state("rs_1", "enc-blob")),
     StreamTextDelta(text="Hello"),
 ]
@@ -766,7 +772,7 @@ def _assert_full_response(result: ModelResponse | ModelCallFailure) -> None:
         AssistantMessage(
             content=(
                 ContentReasoning(
-                    text="hm", form="summary", reasoning_state=_openai_state("rs_1", "enc-blob")
+                    reasoning=None, summary="hm", reasoning_state=_openai_state("rs_1", "enc-blob")
                 ),
                 ContentText(text="Hello"),
                 ContentToolUse(id="call_9", name="run", input={"x": 2}, parse_error=None),
@@ -797,6 +803,80 @@ def test_raw_message_is_the_terminal_response() -> None:
     assert decoder.raw_message() == _TERMINAL
 
 
+def _assert_alike(
+    streamed: ModelResponse | ModelCallFailure, whole: ModelResponse | ModelCallFailure
+) -> None:
+    """The same outcome: an equal response, or a failure of the same category."""
+    if isinstance(streamed, ModelCallFailure):
+        assert isinstance(whole, ModelCallFailure)
+        assert whole.category == streamed.category
+    else:
+        assert whole == streamed
+
+
+_HELLO_ITEM: dict[str, Any] = {
+    "type": "message",
+    "id": "msg_1",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "Hello", "annotations": []}],
+}
+
+
+def _ended(status: str, **fields: Any) -> dict[str, Any]:
+    return _response({"status": status, "output": [_HELLO_ITEM], **fields})
+
+
+# Each outcome as a stream and as the whole `Response` body that the same call returns unstreamed.
+_OUTCOMES: dict[str, tuple[list[bytes], dict[str, Any]]] = {
+    "completed": (
+        [
+            _sse(
+                {
+                    "type": "response.completed",
+                    "sequence_number": 0,
+                    "response": _ended("completed"),
+                }
+            )
+        ],
+        _ended("completed"),
+    ),
+    **{
+        reason: (
+            [
+                _sse(
+                    {
+                        "type": "response.incomplete",
+                        "sequence_number": 0,
+                        "response": _ended("incomplete", incomplete_details={"reason": reason}),
+                    }
+                )
+            ],
+            _ended("incomplete", incomplete_details={"reason": reason}),
+        )
+        for reason in ("max_output_tokens", "content_filter")
+    },
+    **{
+        name: (
+            [_sse({"type": "response.failed", "sequence_number": 0, "response": failed})],
+            failed,
+        )
+        for name, failed in {
+            "failed_with_an_error": _response(
+                {"status": "failed", "error": {"code": "server_error", "message": "boom"}}
+            ),
+            "failed_without_an_error": _response({"status": "failed", "error": None}),
+        }.items()
+    },
+}
+
+
+@pytest.mark.parametrize("outcome", sorted(_OUTCOMES))
+def test_each_outcome_decodes_alike_streamed_and_whole(outcome: str) -> None:
+    frames, whole = _OUTCOMES[outcome]
+    _assert_alike(_decode(*frames)[1], decode_responses_response(json.dumps(whole).encode()))
+
+
 def test_non_streamed_response_decodes_like_the_stream() -> None:
     _assert_full_response(decode_responses_response(json.dumps(_TERMINAL).encode()))
 
@@ -817,7 +897,7 @@ def test_content_only_reasoning_item_is_literal_reasoning() -> None:
     )
     result = decode_responses_response(json.dumps(body).encode())
     assert isinstance(result, ModelResponse)
-    assert result.output[0].content[0] == ContentReasoning(text="raw thoughts", form="full")
+    assert result.output[0].content[0] == ContentReasoning(reasoning="raw thoughts", summary=None)
 
 
 def test_incomplete_response_maps_to_max_tokens() -> None:
@@ -954,13 +1034,64 @@ class _Upstream:
             raise answer
         return answer
 
-    def api(self) -> OpenAIResponsesAPI:
+    def api(self, stream_in_generate: bool = True) -> OpenAIResponsesAPI:
         client = AsyncOpenAI(
             api_key="k",
             base_url="https://openai.test/v1",
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handler)),
         )
-        return OpenAIResponsesAPI("test-model", client=client)
+        return OpenAIResponsesAPI(
+            "test-model", client=client, stream_in_generate=stream_in_generate
+        )
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "cancelled"])
+def test_a_response_that_did_not_finish_is_a_failure(status: str) -> None:
+    result = decode_responses_response(json.dumps(_response({"status": status})).encode())
+    assert isinstance(result, ModelCallFailure)
+    assert status in result.description
+
+
+@pytest.mark.parametrize("where", ["extra", "extra_body"])
+async def test_generate_without_streaming_refuses_a_background_request(where: str) -> None:
+    upstream = _Upstream([])
+    client = AsyncOpenAI(
+        api_key="k",
+        base_url="https://openai.test/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(upstream.handler)),
+    )
+    background: JSONObject = {"background": True}
+    api = OpenAIResponsesAPI(
+        "test-model",
+        client=client,
+        extra_body=background if where == "extra_body" else None,
+        stream_in_generate=False,
+    )
+    sampling = SamplingParams(extra=background if where == "extra" else {})
+    with pytest.raises(CodecError, match="background"):
+        await api.generate(_request(context=_HI, sampling=sampling))
+    assert upstream.seen == []
+
+
+async def test_a_streamed_background_request_is_sent() -> None:
+    # The stream stays open until the background response finishes.
+    stream = httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=b"".join(_FULL_STREAM)
+    )
+    upstream = _Upstream([stream])
+    sampling = SamplingParams(extra={"background": True})
+    _assert_full_response(await upstream.api().generate(_request(context=_HI, sampling=sampling)))
+    (request,) = upstream.seen
+    assert json.loads(request.content)["background"] is True
+
+
+async def test_generate_without_streaming_decodes_one_whole_response() -> None:
+    upstream = _Upstream([httpx2.Response(200, json=_TERMINAL)])
+    _assert_full_response(
+        await upstream.api(stream_in_generate=False).generate(_request(context=_HI))
+    )
+    (request,) = upstream.seen
+    assert "stream" not in json.loads(request.content)
 
 
 async def test_transport_sends_the_encoded_body_and_decodes_the_stream() -> None:
@@ -1065,14 +1196,6 @@ async def test_breakpoints_are_kept_for_a_model_that_takes_them() -> None:
     upstream = _Upstream([_ok()])
     _assert_full_response(await upstream.api().generate(_CACHED))
     assert _parts_sent(upstream)[0][0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
-
-
-async def test_transport_returns_connection_errors_as_overloaded() -> None:
-    upstream = _Upstream([httpx2.ConnectError("refused")])
-    result = await upstream.api().generate(_request(context=_HI))
-    assert isinstance(result, ModelCallFailure)
-    assert result.category == "overloaded"
-    assert result.provider_http_status is None
 
 
 # --- forwarding ----------------------------------------------------------------------------------

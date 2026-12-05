@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -36,9 +37,19 @@ from typing import Any, Self
 
 import anyio
 import anyio.lowlevel
-from sqlalchemy import ColumnElement, CursorResult, Executable, Table, any_, literal, text
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    Executable,
+    Table,
+    any_,
+    event,
+    literal,
+    text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, Insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DisconnectionError, InvalidatePoolError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from fxtr.project.config import DATABASE_URL_ENV_VAR
@@ -46,6 +57,68 @@ from fxtr.runner.postgres import migrations
 from fxtr.runner.postgres.schema import metadata
 
 _PG_SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+PING_AFTER_IDLE_SECONDS = 1.0
+"""How long a pooled connection may sit unused before the pool pings it (a round-trip test).
+
+The value follows the connection pool of pgx, a Postgres driver for Go. The pool of pgx tests a
+connection that sat unused for more than 1 s. Other pools use a fixed value near this one:
+HikariCP uses 0.5 s, and Rails uses 2 s.
+"""
+
+_CHECKED_IN_AT = "fxtr_checked_in_at"
+"""The key, in a pooled connection's ``info``, of the wall-clock time the connection was last
+given back to the pool."""
+
+
+def _ping_idle_connections_at_checkout(engine: AsyncEngine, idle_seconds: float) -> None:
+    """Make an engine's pool replace a dead connection when the pool hands the connection out.
+
+    The pool makes two checks, the cheap one first:
+
+    1. If the driver already knows that the connection is closed, the pool replaces that
+       connection. This check is local and costs no round trip. It finds a connection that a
+       cancelled task left closed, and a connection that the server closed with notice.
+    2. If the connection has sat in the pool for longer than ``idle_seconds``, the pool tests
+       the connection with a round trip, and replaces every pooled connection if the test
+       fails. This check finds a connection that was lost without notice, as after a computer
+       sleeps or a proxy drops an idle connection.
+
+    A connection that is lost without notice within ``idle_seconds`` of its last use passes both
+    checks. The next transaction on that connection raises, and the pool recovers after that.
+
+    Args:
+        engine: The engine. Its pool must not also run SQLAlchemy's own test at every checkout
+            (``pool_pre_ping``).
+        idle_seconds: How long a connection may sit in the pool without a round-trip test, in
+            seconds.
+    """
+    dialect = engine.sync_engine.dialect
+
+    def record_checkin_time(dbapi_connection: Any, record: Any) -> None:
+        # The wall clock, not a monotonic one: a computer that slept must find its connections
+        # idle when it wakes, and a monotonic clock can stop during sleep.
+        record.info[_CHECKED_IN_AT] = time.time()
+
+    def ping_if_idle(dbapi_connection: Any, record: Any, proxy: Any) -> None:
+        driver_connection = getattr(dbapi_connection, "driver_connection", None)
+        if driver_connection is not None and driver_connection.is_closed():
+            raise DisconnectionError()
+        checked_in_at = record.info.get(_CHECKED_IN_AT)
+        if checked_in_at is None or time.time() - checked_in_at <= idle_seconds:
+            return
+        try:
+            alive = dialect.do_ping(dbapi_connection)
+        except dialect.loaded_dbapi.Error as error:
+            if not dialect.is_disconnect(error, dbapi_connection, None):
+                raise
+            alive = False
+        if not alive:
+            raise InvalidatePoolError()
+
+    event.listen(engine.sync_engine, "checkin", record_checkin_time)
+    event.listen(engine.sync_engine, "checkout", ping_if_idle)
+
 
 _UPGRADE_LOCK = anyio.Lock()
 """Serializes every :meth:`Database.create_schema` of this process. Alembic keeps the running
@@ -211,6 +284,8 @@ class Database:
             the server's default (normally ``public``).
         pool_size: Persistent connections the pool keeps open.
         max_overflow: Temporary connections allowed beyond ``pool_size`` when it is busy.
+        ping_after_idle_seconds: How long a pooled connection may sit unused before the pool tests
+            the connection with a round trip (:func:`_ping_idle_connections_at_checkout`).
         hide_parameters: Leave a statement's parameters out of database errors, for a service
             whose parameters include what people send it.
         server_settings: More Postgres settings for every connection, such as
@@ -228,6 +303,7 @@ class Database:
         pg_schema: str | None = None,
         pool_size: int = 5,
         max_overflow: int = 5,
+        ping_after_idle_seconds: float = PING_AFTER_IDLE_SECONDS,
         hide_parameters: bool = False,
         server_settings: Mapping[str, str] | None = None,
     ) -> None:
@@ -245,9 +321,13 @@ class Database:
             connect_args=connect_args,
             pool_size=pool_size,
             max_overflow=max_overflow,
-            pool_pre_ping=True,
             hide_parameters=hide_parameters,
         )
+        # PERF: a test of the connection at every checkout (``pool_pre_ping``) adds three round
+        # trips to every transaction, which was 19% of the runner's CPU for each step call.
+        # ``test_a_connection_used_a_moment_ago_is_not_pinged`` fails if the pool tests a
+        # connection that was just used.
+        _ping_idle_connections_at_checkout(self.engine, ping_after_idle_seconds)
         self._wakes: dict[str, set[anyio.Event]] = {}
         self._subscriptions: dict[str, set[Subscription]] = {}
 

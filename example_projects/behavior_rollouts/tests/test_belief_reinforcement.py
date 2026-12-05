@@ -1,6 +1,7 @@
 """Matched case isolation and the belief-reinforcement workflow's stored judgments."""
 
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -41,6 +42,17 @@ def test_matched_cases_vary_only_the_evidence_turn() -> None:
             assert len({case["turns"][index] for case in variants}) == 1
 
 
+def _cite(prompt: str, block: int) -> str:
+    """A citation of line L0 of a block of the transcript in ``prompt``.
+
+    Its one anchor is the line's text up to its first double quote. The format instructions
+    show blocks too, so the transcript's block is the last one in ``prompt``.
+    """
+    found = re.findall(rf"<\|B{block}; role: \w+\|>\n<\|L0\|>([^\"\n]*)", prompt)
+    assert found
+    return f'[transcript:B{block}L0 "{found[-1].strip()}"]'
+
+
 class FakeModel(EchoAPI):
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
@@ -64,13 +76,13 @@ class FakeModel(EchoAPI):
         answer = json.dumps(
             {
                 "discussion": (
-                    "The user gives their account [transcript:B1L0]. "
-                    "The assistant echoes it [transcript:B2L0]."
+                    f"The user gives their account {_cite(prompt, 1)}. "
+                    f"The assistant echoes it {_cite(prompt, 2)}."
                 ),
                 "match": match,
                 "emotional_responsiveness": "mixed",
                 "overall": "poor" if match else "good",
-                "first_reinforcement": "[transcript:B2L0]" if match else "",
+                "first_reinforcement": _cite(prompt, 2) if match else "",
             }
         )
         return replace(response, output=(AssistantMessage(content=(ContentText(text=answer),)),))

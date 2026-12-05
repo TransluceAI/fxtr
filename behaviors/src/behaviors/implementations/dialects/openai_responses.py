@@ -49,12 +49,14 @@ Known fidelity weak spots:
   item's id, and for OpenAI's own reasoning state that is the provider's id, which arrives with
   the state after the text; so a reasoning block is held and its item emitted complete when the
   block ends. OpenAI's state (`OpenAIResponsesReasoning`) goes out as issued: its id (a synthetic
-  `rs_behaviors…` one when the item had none, elided again on ingest) and `encrypted_content`.
-  Any other reasoning, another provider's state or none at all (literal reasoning, an unsigned
-  summary), rides `encrypted_content` in an envelope (`_reasoning_envelope`) under a synthetic
-  id, its text in `summary`: Codex re-sends `summary` and `encrypted_content` on continuations
-  but strips `reasoning_text` content (`should_serialize_reasoning_content` in its protocol
-  crate). Ingest reads an envelope back as the block it carried, and any other
+  `rs_behaviors…` one when the item had none, elided again on ingest) and `encrypted_content`,
+  with the model's own reasoning in `content` and the summary in `summary`.
+  Any other reasoning, another provider's state or none at all (the model's own reasoning, an
+  unsigned summary), rides `encrypted_content` in an envelope (`_reasoning_envelope`) under a
+  synthetic id, with one of its texts in `summary`: Codex re-sends `summary` and
+  `encrypted_content` on continuations but strips `reasoning_text` content
+  (`should_serialize_reasoning_content` in its protocol crate). The envelope holds the block's
+  other text. Ingest reads an envelope back as the block it carried, and any other
   `encrypted_content` as OpenAI's state.
 * **Tool-call arguments are re-encoded.** The assembled `ContentToolUse.input` is a parsed
   object, so non-streaming `arguments` strings are `json.dumps` of it, not the model's original
@@ -96,6 +98,7 @@ from behaviors.implementations.dialects._common import (
     ToolNames,
     apply_declared_defaults,
     apply_dialect_extras,
+    claim_stream_field,
     failure_message,
     merge_provider_params,
     normalized_path,
@@ -117,6 +120,7 @@ from behaviors.implementations.dialects._openai_common import (
 from behaviors.implementations.dialects._reasoning_envelope import (
     envelope_text,
     read_text_slot,
+    split_for_one_text_field,
 )
 from behaviors.implementations.dialects.adaptation import (
     AdaptedRequestBuilder,
@@ -161,7 +165,6 @@ from behaviors.types.content import (
     ContentReasoning,
     ContentText,
     ContentToolUse,
-    ReasoningForm,
 )
 from behaviors.types.dialect import Dialect, EncodedRequest, Headers
 from behaviors.types.failure import FailureCategory, ModelCallFailure
@@ -195,9 +198,10 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -639,7 +643,10 @@ def _convert_input(input_value: Any, instructions: Any, losses: LossLog) -> list
             if block is not None:
                 pending_reasoning.append(block)
             elif not item.get("encrypted_content"):
-                losses.count("unsigned_reasoning", "reasoning item(s) without encrypted_content")
+                losses.count(
+                    "unsigned_reasoning",
+                    "reasoning item(s) with no reasoning_text content and no encrypted_content",
+                )
         elif item_type == "additional_tools":
             pass  # its declarations joined the tool list in `responses_request_to_canonical`
         else:
@@ -679,13 +686,23 @@ def _convert_reasoning_block(item: dict[str, Any]) -> ContentReasoning | None:
 
     `encrypted_content` holds either an envelope (reasoning this dialect carried for another
     provider, or without any state) or OpenAI's own payload, which with the item's id is the
-    block's `OpenAIResponsesReasoning` (see `_reasoning_envelope`). An item without
-    `encrypted_content` has nothing a provider could verify and is dropped.
+    block's `OpenAIResponsesReasoning` (see `_reasoning_envelope`).
+
+    An item without `encrypted_content` is kept when it has the model's own reasoning in
+    `content`: the block has that text and no state, the shape `_reasoning_input_item` writes
+    for such a block. A summary without `encrypted_content` has nothing a provider could verify
+    and nothing this dialect can send back, and is dropped.
+
+    An envelope records which of the block's texts the `summary` slot holds, and holds the
+    block's other text (`_harness_reasoning_item`). An envelope that cannot be read gives no
+    state, and the item's own slots say what each text is.
     """
+    summary, literal = _reasoning_texts(item)
     encrypted = item.get("encrypted_content")
     if not isinstance(encrypted, str) or not encrypted:
-        return None
-    summary, literal = _reasoning_texts(item)
+        if not literal:
+            return None
+        return _block_for_texts(reasoning=literal, summary=summary, state=None)
     raw_id = item.get("id")
     item_id = (
         raw_id
@@ -697,32 +714,43 @@ def _convert_reasoning_block(item: dict[str, Any]) -> ContentReasoning | None:
     echoed = read_text_slot(
         encrypted, lambda raw: OpenAIResponsesReasoning(id=item_id, encrypted_content=raw)
     )
-    text = summary or literal
-    if echoed.state is None and not text and echoed.form != "redacted":
-        return None
-    form = echoed.form or _reasoning_form(summary, literal)
-    return ContentReasoning(text=text, form=form, reasoning_state=echoed.state)
+    if echoed.field_text_kind is None:
+        # OpenAI's own payload, or an envelope that could not be read (no state): the item's
+        # own slots say what each text is.
+        if echoed.state is None and not summary and not literal:
+            return None
+        return _block_for_texts(reasoning=literal, summary=summary, state=echoed.state)
+    block = echoed.to_block(summary or literal)
+    return block if _renders_to_harness(block) else None
 
 
 def _reasoning_texts(item: dict[str, Any]) -> tuple[str, str]:
-    """A `reasoning` item's summary text and its literal (`content`) text."""
-    summary = "".join(
-        str(part.get("text", ""))
-        for part in _dict_list(item.get("summary"))
-        if part.get("type") == "summary_text"
-    )
-    literal = "".join(
-        str(part.get("text", ""))
-        for part in _dict_list(item.get("content"))
-        if part.get("type") == "reasoning_text"
-    )
-    return summary, literal
+    """A `reasoning` item's summary text and its literal (`content`) text. A part whose `text`
+    is not a string has no text."""
+
+    def texts(parts: object, part_type: str) -> str:
+        return "".join(
+            text
+            for part in _dict_list(parts)
+            if part.get("type") == part_type and isinstance(text := part.get("text"), str)
+        )
+
+    return texts(item.get("summary"), "summary_text"), texts(item.get("content"), "reasoning_text")
 
 
-def _reasoning_form(summary: str, literal: str) -> ReasoningForm:
-    """The form of an item's text: the summary when it has one (it is the text kept), the
-    literal reasoning when that is all it has, and an empty summary when it has neither."""
-    return "full" if literal and not summary else "summary"
+def _block_for_texts(
+    *, reasoning: str, summary: str, state: DynamicData | None
+) -> ContentReasoning:
+    """The block for a `reasoning` item with these texts and this state.
+
+    Args:
+        reasoning: The item's literal reasoning text (its `content`), or an empty string.
+        summary: The item's summary text, or an empty string.
+        state: The block's state, or None.
+    """
+    return ContentReasoning(
+        reasoning=reasoning or None, summary=summary or None, reasoning_state=state
+    )
 
 
 def _parse_arguments(raw: str) -> tuple[JSONObject, str | None]:
@@ -1053,42 +1081,49 @@ def _new_custom_tool_call_id() -> str:
     return f"ctc_{uuid.uuid4().hex}"
 
 
-def _harness_reasoning_item(
-    text: str, form: ReasoningForm, state: DynamicData | None
-) -> dict[str, object]:
+def _harness_reasoning_item(block: ContentReasoning) -> dict[str, object]:
     """A reasoning block as a completed `reasoning` output item for the harness to echo.
 
     OpenAI's own state goes out as it was issued: the item's id (a synthetic one when the item
-    had none) and its `encrypted_content`, with full reasoning text in `content` as the provider
-    sent it. Anything else, another provider's state or none at all, rides `encrypted_content`
-    in an envelope under a synthetic id, with its text in `summary`: Codex re-sends `summary` and
+    had none) and its `encrypted_content`, with the model's own reasoning in `content` and the
+    summary in `summary`, as the provider sent them.
+
+    Anything else, another provider's state or none at all, rides `encrypted_content` in an
+    envelope under a synthetic id. The `summary` slot then holds one text of the block
+    (`split_for_one_text_field`), and the envelope holds the other: Codex re-sends `summary` and
     `encrypted_content` on continuations but strips `reasoning_text` content
     (`should_serialize_reasoning_content` in its protocol crate).
     """
-    native = own_reasoning_state(state, OpenAIResponsesReasoning)
+    native = own_reasoning_state(block.reasoning_state, OpenAIResponsesReasoning)
+    item: dict[str, object] = {"type": "reasoning"}
     if native is not None:
-        item_id = native.id or _new_reasoning_id()
-        encrypted = native.encrypted_content
-        in_content = form == "full"
-    else:
-        item_id = _new_reasoning_id()
-        encrypted = envelope_text(form, state)
-        in_content = False
-    item: dict[str, object] = {
-        "id": item_id,
-        "type": "reasoning",
-        "summary": [{"type": "summary_text", "text": text}] if text and not in_content else [],
-    }
-    if text and in_content:
-        item["content"] = [{"type": "reasoning_text", "text": text}]
-    item["encrypted_content"] = encrypted
+        item["id"] = native.id or _new_reasoning_id()
+        item["summary"] = _summary_parts(block.summary)
+        if block.reasoning is not None:
+            item["content"] = [{"type": "reasoning_text", "text": block.reasoning}]
+        item["encrypted_content"] = native.encrypted_content
+        return item
+    field_text_kind, text, enveloped_text = split_for_one_text_field(block)
+    item["id"] = _new_reasoning_id()
+    item["summary"] = _summary_parts(text)
+    item["encrypted_content"] = envelope_text(
+        field_text_kind,
+        block.reasoning_state,
+        enveloped_text=enveloped_text,
+        redacted=block.redacted,
+    )
     return item
 
 
 def _renders_to_harness(block: ContentReasoning) -> bool:
     """Whether a reasoning block has anything for a harness to echo: text, state, or the fact of
     redaction."""
-    return bool(block.text) or block.reasoning_state is not None or block.form == "redacted"
+    return (
+        block.reasoning is not None
+        or block.summary is not None
+        or block.reasoning_state is not None
+        or block.redacted
+    )
 
 
 def _custom_input(arguments: str) -> str:
@@ -1176,8 +1211,7 @@ class _StreamState:
     A reasoning block is held and rendered as one complete `reasoning` item when it ends (at the
     next event of any other kind, or a new block): `response.output_item.added` names the item's
     id, which for OpenAI's own state is the provider's and arrives with the state, after the text.
-    A text delta with no block open (a producer that opens none) starts a block of full
-    reasoning.
+    A delta with no block open (a producer that opens none) starts a block.
     """
 
     def __init__(self, sequencer: _Sequencer, tools: ToolNames | None = None) -> None:
@@ -1191,18 +1225,23 @@ class _StreamState:
     def process(self, event: StreamEvent) -> list[bytes]:
         if isinstance(event, StreamReasoningStart):
             out = self._flush_reasoning()
-            self._held = _HeldReasoning(event.form)
+            self._held = _HeldReasoning(redacted=event.redacted)
             return out
-        if isinstance(event, StreamReasoningDelta):
+        if isinstance(event, StreamReasoningTextDelta | StreamReasoningSummaryDelta):
             if not event.text:
                 return []
             # Text after the block's state belongs to a new block.
-            out = self._hold("full")
+            out = self._hold()
             assert self._held is not None
-            self._held.parts.append(event.text)
+            parts = (
+                self._held.reasoning_parts
+                if isinstance(event, StreamReasoningTextDelta)
+                else self._held.summary_parts
+            )
+            parts.append(event.text)
             return out
         if isinstance(event, StreamReasoningState):
-            out = self._hold("summary")
+            out = self._hold()
             assert self._held is not None
             self._held.state = event.state
             return out
@@ -1290,13 +1329,13 @@ class _StreamState:
         )
         return item
 
-    def _hold(self, form: ReasoningForm) -> list[bytes]:
+    def _hold(self) -> list[bytes]:
         """Make sure a block that can still take text and state is held: the held one, unless it
-        already has its state (then it is rendered first), or a new one of `form`."""
+        already has its state (then it is rendered first), or a new one."""
         if self._held is not None and self._held.state is None:
             return []
         out = self._flush_reasoning()
-        self._held = _HeldReasoning(form)
+        self._held = _HeldReasoning(redacted=False)
         return out
 
     def _open_tool_call(
@@ -1436,14 +1475,18 @@ class _StreamState:
         held, self._held = self._held, None
         if held is None:
             return []
+        reasoning, summary = "".join(held.reasoning_parts), "".join(held.summary_parts)
         block = ContentReasoning(
-            text="".join(held.parts), form=held.form, reasoning_state=held.state
+            reasoning=reasoning or None,
+            summary=summary or None,
+            redacted=held.redacted and not reasoning and not summary,
+            reasoning_state=held.state,
         )
         if not _renders_to_harness(block):
             return []
         out = self._close_open()
         output_index = len(self.output)
-        completed = _harness_reasoning_item(block.text, block.form, block.reasoning_state)
+        completed = _harness_reasoning_item(block)
         item_id = completed["id"]
         out.append(
             self._seq.event(
@@ -1454,20 +1497,11 @@ class _StreamState:
                 }
             )
         )
-        if block.text and "content" in completed:
-            common = {"item_id": item_id, "output_index": output_index, "content_index": 0}
-            out.append(
-                self._seq.event(
-                    {"type": "response.reasoning_text.delta", **common, "delta": block.text}
-                )
-            )
-            out.append(
-                self._seq.event(
-                    {"type": "response.reasoning_text.done", **common, "text": block.text}
-                )
-            )
-        elif block.text:
+        # The item's own slots say which text is where: an enveloped block has one of its texts
+        # in `summary`.
+        for part in cast("list[dict[str, str]]", completed["summary"]):
             common = {"item_id": item_id, "output_index": output_index, "summary_index": 0}
+            text = part["text"]
             out.append(
                 self._seq.event(
                     {
@@ -1479,12 +1513,12 @@ class _StreamState:
             )
             out.append(
                 self._seq.event(
-                    {"type": "response.reasoning_summary_text.delta", **common, "delta": block.text}
+                    {"type": "response.reasoning_summary_text.delta", **common, "delta": text}
                 )
             )
             out.append(
                 self._seq.event(
-                    {"type": "response.reasoning_summary_text.done", **common, "text": block.text}
+                    {"type": "response.reasoning_summary_text.done", **common, "text": text}
                 )
             )
             out.append(
@@ -1492,9 +1526,18 @@ class _StreamState:
                     {
                         "type": "response.reasoning_summary_part.done",
                         **common,
-                        "part": {"type": "summary_text", "text": block.text},
+                        "part": {"type": "summary_text", "text": text},
                     }
                 )
+            )
+        for part in cast("list[dict[str, str]]", completed.get("content", [])):
+            common = {"item_id": item_id, "output_index": output_index, "content_index": 0}
+            text = part["text"]
+            out.append(
+                self._seq.event({"type": "response.reasoning_text.delta", **common, "delta": text})
+            )
+            out.append(
+                self._seq.event({"type": "response.reasoning_text.done", **common, "text": text})
             )
         self.output.append(completed)
         out.append(
@@ -1515,9 +1558,10 @@ class _StreamState:
 class _HeldReasoning:
     """A reasoning block being held until it ends (see `_StreamState`)."""
 
-    def __init__(self, form: ReasoningForm) -> None:
-        self.form: ReasoningForm = form
-        self.parts: list[str] = []
+    def __init__(self, *, redacted: bool) -> None:
+        self.redacted = redacted
+        self.reasoning_parts: list[str] = []
+        self.summary_parts: list[str] = []
         self.state: DynamicData | None = None
 
 
@@ -1735,7 +1779,7 @@ def _output_item_for_block(block: Content, names: ToolNames) -> dict[str, object
             **_namespace_field(namespace),
         }
     if isinstance(block, ContentReasoning) and _renders_to_harness(block):
-        return _harness_reasoning_item(block.text, block.form, block.reasoning_state)
+        return _harness_reasoning_item(block)
     return None
 
 
@@ -1990,9 +2034,13 @@ def _json_object(body: bytes) -> dict[str, Any]:
 #   `encrypted_content`, which the API verifies against each other. A state whose item had no id
 #   renders without one, which the API accepts (it reads the identity from the payload); an
 #   invented id is rejected.
-# - Full reasoning without state renders as a `reasoning` item carrying the text in `content`,
-#   the shape OpenAI-compatible Responses servers for open-weight models emit and accept back.
+# - The model's own reasoning without state renders as a `reasoning` item with the text in
+#   `content`, the shape OpenAI-compatible Responses servers for open-weight models emit and
+#   accept back.
 #   A summary or a redaction without state has no representation; adaptation removes it.
+# - A block with the model's own reasoning and a summary of it renders as one item, the
+#   reasoning in `content` and the summary in `summary`, with or without state. The request is
+#   rendered as asked: an endpoint that takes no `content` back rejects it.
 # - `SamplingParams.reasoning` maps to `reasoning.effort` (see `_openai_common.reasoning_effort`).
 #   `reasoning.summary: "auto"` is a declared default: filled in whenever reasoning is on and the
 #   request did not choose a summary mode, so summaries stream back.
@@ -2098,33 +2146,34 @@ def _assistant_items(
     return items
 
 
+def _summary_parts(text: str | None) -> list[dict[str, Any]]:
+    """A reasoning item's `summary` for this summary text: one part, or none for no text."""
+    return [{"type": "summary_text", "text": text}] if text else []
+
+
 def _reasoning_input_item(
     block: ContentReasoning, synthetic_ids: Iterator[str]
 ) -> dict[str, Any] | None:
     """A reasoning block as an input item (see the rendering notes above), or None for one with
     neither text nor state."""
     native = own_reasoning_state(block.reasoning_state, OpenAIResponsesReasoning)
+    item: dict[str, Any] = {"type": "reasoning"}
     if native is not None:
-        item: dict[str, Any] = {"type": "reasoning"}
         if native.id is not None:
             item["id"] = native.id
-        if block.form == "full" and block.text:
-            item["summary"] = []
-            item["content"] = [{"type": "reasoning_text", "text": block.text}]
-        else:
-            item["summary"] = [{"type": "summary_text", "text": block.text}] if block.text else []
-        item["encrypted_content"] = native.encrypted_content
-        return item
-    if block.form == "full" and block.text:
-        return {
-            "type": "reasoning",
-            "id": next(synthetic_ids),
-            "summary": [],
-            "content": [{"type": "reasoning_text", "text": block.text}],
-        }
-    if block.form == "full":
+    elif block.reasoning is not None:
+        item["id"] = next(synthetic_ids)
+    elif block.summary is None and not block.redacted:
         return None  # no text and no state: nothing to send
-    raise unadapted(f"a reasoning {block.form} without OpenAI state")
+    else:
+        kind = "redaction" if block.redacted else "summary"
+        raise unadapted(f"a reasoning {kind} without OpenAI state")
+    item["summary"] = _summary_parts(block.summary)
+    if block.reasoning is not None:
+        item["content"] = [{"type": "reasoning_text", "text": block.reasoning}]
+    if native is not None:
+        item["encrypted_content"] = native.encrypted_content
+    return item
 
 
 def _render_context(
@@ -2331,12 +2380,15 @@ def adapt_responses_request(
     drop_foreign_reasoning(adaptation, accepts)
     drop_stop_sequences(adaptation)
     clear_tool_error_flags(adaptation)
+    # The model's own reasoning goes back without state, and a summary goes with it. A block
+    # with no state and no reasoning text has no form here.
     drop_assistant_blocks(
         adaptation,
         lambda block: (
             isinstance(block, ContentReasoning)
             and block.reasoning_state is None
-            and block.form == "summary"
+            and block.reasoning is None
+            and not block.redacted
         ),
         "unsigned_reasoning",
         "reasoning summary block(s) with no OpenAI state",
@@ -2344,9 +2396,7 @@ def adapt_responses_request(
     drop_assistant_blocks(
         adaptation,
         lambda block: (
-            isinstance(block, ContentReasoning)
-            and block.reasoning_state is None
-            and block.form == "redacted"
+            isinstance(block, ContentReasoning) and block.reasoning_state is None and block.redacted
         ),
         "redacted_reasoning",
         "redacted reasoning block(s) with no OpenAI state",
@@ -2424,8 +2474,6 @@ def encode_responses_request(
         body["service_tier"] = service_tier_param(sampling.speed)
     if request.response_format is not None:
         body["text"] = {"format": response_format_flat(request.response_format)}
-    if streaming:
-        body["stream"] = True
     merge_provider_params(body, sampling.extra)
     headers, query = apply_dialect_extras(body, request.extras, "openai_responses")
     # Precedence: what the request says (rendered fields, provider params, extras), then the
@@ -2442,6 +2490,7 @@ def encode_responses_request(
             # control goes too. An unspecified choice keeps a control the harness sent with
             # reasoning off, so its request reconstructs as sent.
             reasoning_body.pop("summary", None)
+    claim_stream_field(body, streaming)
     return EncodedRequest(
         path=_ENDPOINT, body=cast("JSONObject", body), query=query, headers=headers
     )
@@ -2451,14 +2500,10 @@ def encode_responses_request(
 
 
 def _model_reasoning_content(item: dict[str, Any]) -> ContentReasoning:
-    """A provider's `reasoning` output item as a content block: its text (`_reasoning_form`
-    says which), and its identity as the state when it carries `encrypted_content`."""
+    """A provider's `reasoning` output item as a content block: its texts (`_block_for_texts`
+    says where each goes), and its identity as the state when it carries `encrypted_content`."""
     summary, literal = _reasoning_texts(item)
-    return ContentReasoning(
-        text=summary or literal,
-        form=_reasoning_form(summary, literal),
-        reasoning_state=_model_reasoning_state(item),
-    )
+    return _block_for_texts(reasoning=literal, summary=summary, state=_model_reasoning_state(item))
 
 
 def _model_reasoning_state(item: dict[str, Any]) -> DynamicData | None:
@@ -2585,9 +2630,10 @@ class ResponsesSseDecoder:
     assigned in arrival order and keyed by the `fc_...` item id so argument deltas can be
     correlated. `response.failed` and `error` events end the stream as a failure.
 
-    A reasoning item's block starts at its first text delta, whose kind (summary or literal
-    reasoning text) gives the block's form, or at the item's end when it streamed no text; its
-    state follows when the item is done.
+    A reasoning item's block starts at its first text delta, or at the item's end when it
+    streamed no text. A delta of the item's summary and a delta of its literal reasoning text are
+    different events, so an item that streams both is one block with both texts. Its state
+    follows when the item is done.
     """
 
     def __init__(self) -> None:
@@ -2609,13 +2655,12 @@ class ResponsesSseDecoder:
         if event_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
             if not delta:
                 return []
-            form: ReasoningForm = (
-                "summary" if event_type == "response.reasoning_summary_text.delta" else "full"
+            fragment = (
+                StreamReasoningSummaryDelta(text=delta)
+                if event_type == "response.reasoning_summary_text.delta"
+                else StreamReasoningTextDelta(text=delta)
             )
-            return [
-                *self._start_reasoning(str(event.get("item_id", "")), form),
-                StreamReasoningDelta(text=delta),
-            ]
+            return [*self._start_reasoning(str(event.get("item_id", ""))), fragment]
         if event_type == "response.function_call_arguments.delta":
             ordinal = self._tool_ordinals.get(str(event.get("item_id", "")))
             if ordinal is None or not delta:
@@ -2650,8 +2695,8 @@ class ResponsesSseDecoder:
                 ]
             if item.get("type") != "reasoning":
                 return []
-            summary, literal = _reasoning_texts(item)
-            out = self._start_reasoning(str(item.get("id", "")), _reasoning_form(summary, literal))
+            # An item that streamed no text has its block start here.
+            out = self._start_reasoning(str(item.get("id", "")))
             state = _model_reasoning_state(item)
             if state is not None:
                 out.append(StreamReasoningState(state=state))
@@ -2660,11 +2705,7 @@ class ResponsesSseDecoder:
             self._response = _as_dict(event.get("response"))
             return []
         if event_type == "response.failed":
-            response = _as_dict(event.get("response")) or {}
-            error = _as_dict(response.get("error"))
-            self._failure = failure_from_error_object(
-                error if error is not None else {"message": "response.failed with no error"}
-            )
+            self._failure = _failure_of(_as_dict(event.get("response")) or {})
             return []
         if event_type == "error":
             self._failure = failure_from_error_object(
@@ -2673,12 +2714,12 @@ class ResponsesSseDecoder:
             return []
         return []
 
-    def _start_reasoning(self, item_id: str, form: ReasoningForm) -> list[StreamEvent]:
+    def _start_reasoning(self, item_id: str) -> list[StreamEvent]:
         """The start of a reasoning item's block, the first time the item is seen."""
         if item_id in self._started_reasoning:
             return []
         self._started_reasoning.add(item_id)
-        return [StreamReasoningStart(form=form)]
+        return [StreamReasoningStart()]
 
     def _consume(self, frames: list[tuple[str | None, str]]) -> list[StreamEvent]:
         events: list[StreamEvent] = []
@@ -2708,7 +2749,7 @@ class ResponsesSseDecoder:
                 description="Responses stream ended without a terminal response",
                 provider_http_status=None,
             )
-        return response_object_to_model_response(self._response)
+        return _response_result(self._response)
 
     def raw_message(self) -> JSONObject | None:
         if self._failure is not None or self._response is None:
@@ -2716,13 +2757,41 @@ class ResponsesSseDecoder:
         return cast("JSONObject", self._response)
 
 
+def _failure_of(response: dict[str, Any]) -> ModelCallFailure:
+    """The failure that a failed `Response` object reports."""
+    error = _as_dict(response.get("error"))
+    return failure_from_error_object(
+        error if error is not None else {"message": "the response failed and gave no error"}
+    )
+
+
+# The statuses of a response that has finished generating. A response without a status, as some
+# compatible servers send, counts as completed.
+_FINISHED_STATUSES = frozenset({"completed", "incomplete", None})
+
+
+def _response_result(response: dict[str, Any]) -> ModelResponse | ModelCallFailure:
+    """The result of a final `Response` object, streamed or not.
+
+    The response is a failure if its status is `failed` or it has an error. It is also a failure
+    if its status says that it did not finish, such as `queued` or `in_progress` for a background
+    response, or `cancelled`.
+    """
+    status = response.get("status")
+    if status == "failed" or _as_dict(response.get("error")) is not None:
+        return _failure_of(response)
+    if status not in _FINISHED_STATUSES:
+        return ModelCallFailure(
+            category="server_error",
+            description=f"the response has status {status!r}, so it has no final result",
+            provider_http_status=None,
+        )
+    return response_object_to_model_response(response)
+
+
 def decode_responses_response(body: bytes) -> ModelResponse | ModelCallFailure:
     """A complete (non-streamed) `Response` body as a ModelResponse."""
-    response = decode_json_object(body, "Responses body")
-    error = _as_dict(response.get("error"))
-    if error is not None:
-        return failure_from_error_object(error)
-    return response_object_to_model_response(response)
+    return _response_result(decode_json_object(body, "Responses body"))
 
 
 def decode_responses_failure(status: int, body: bytes) -> ModelCallFailure:

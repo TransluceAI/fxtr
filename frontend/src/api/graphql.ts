@@ -388,8 +388,8 @@ export const LEVEL_OVERVIEW = `query($jobId: ID!, $pathname: String!) {
   }
 }`
 
-export async function fetchOverview(jobId: string, pathname: string, previous?: LevelOverview): Promise<LevelOverview> {
-  const { levelOverview: value } = await gql<{ levelOverview: LevelOverview | null }>(LEVEL_OVERVIEW, { jobId, pathname })
+export async function fetchOverview(jobId: string, pathname: string, previous?: LevelOverview, signal?: AbortSignal): Promise<LevelOverview> {
+  const { levelOverview: value } = await gql<{ levelOverview: LevelOverview | null }>(LEVEL_OVERVIEW, { jobId, pathname }, signal)
   if (!value) throw new Error(`no invocation ${pathname} in job ${jobId}`)
   return { ...value, nodes: inDependencyOrder(previous ? keepingOrderOf(previous.nodes, value.nodes) : value.nodes) }
 }

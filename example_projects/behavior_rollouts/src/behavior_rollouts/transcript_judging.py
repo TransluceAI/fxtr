@@ -7,7 +7,8 @@ their agreement and disagreement are about the same question.
 
 The judge is given the transcript under the name ``TRANSCRIPT``, and its instructions are
 behaviors' defaults (``JUDGE_INSTRUCTIONS``). The transcript is written by behaviors' line
-citation format, so the judge cites it by line (``[transcript:B3L0]``). An output schema's fields
+citation format, so the judge cites it by line, with anchors
+(``[transcript:B3L0 "start"…"end"]``). An output schema's fields
 use the formats in ``CUSTOM_FORMATS``:
 
 - ``AGENT_RUN_LINE_CITATION_FORMAT``: prose with a citation of the transcript's lines after each
@@ -60,8 +61,11 @@ CONTEXT_TEMPLATE = (
     ),
 )
 
+# One citation of lines, with anchors after them if there are any. Behaviors' validator sends back
+# a citation with no anchors, with a message that says how to write them.
 _ONE_LINE_CITATION = re.compile(
-    rf"\[{TRANSCRIPT}:B(?:0|[1-9][0-9]*)L(?:0|[1-9][0-9]*)(?:-L?(?:0|[1-9][0-9]*))?\]"
+    rf"\[{TRANSCRIPT}:B(?:0|[1-9][0-9]*)L(?:0|[1-9][0-9]*)(?:-L?(?:0|[1-9][0-9]*))?"
+    r'(?: "[^"\n]*"(?:\s*(?:…|\.\.\.)\s*"[^"\n]*")?)?\]'
 )
 
 
@@ -72,7 +76,8 @@ def one_line_citation_validator(entities: Mapping[str, Entity], value: JSONValue
     if _ONE_LINE_CITATION.fullmatch(value.strip()) is None:
         return (
             f"Write exactly one citation of the {TRANSCRIPT}'s lines, such as"
-            f" [{TRANSCRIPT}:B4L0], and nothing else; or an empty string when there is none."
+            f' [{TRANSCRIPT}:B4L0 "start"…"end"], and nothing else; or an empty string when there'
+            " is none."
         )
     return agent_run_line_citation_validator(entities, value)
 
@@ -110,7 +115,8 @@ async def judge_transcript(
 
     Every input is stored, so the cache sees each part of the request. The judgment refers to the
     instructions, rubric and transcript by ID. ``output_schema`` is the answer's JSON Schema, as
-    JSON text.
+    JSON text. While the step runs, its preview is the judgment so far, so the viewer shows each
+    answer as the judge writes it.
     """
     api = make_api(model_name)
     try:
@@ -122,6 +128,7 @@ async def judge_transcript(
             output_schema=cast(JSONObject, json.loads(output_schema.text)),
             sampling=sampling.params,
             custom_formats=CUSTOM_FORMATS,
+            preview=context.preview,
         )
     finally:
         with anyio.CancelScope(shield=True):

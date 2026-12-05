@@ -30,7 +30,7 @@ commits its record names to the git remote first):
 
 A remote names its hub project by id, so which project a push reaches does not depend on the
 checkout's directory. ``fxtr remote add --create`` makes a project
-(:meth:`HttpHubClient.create_project`) for the checkout's GitHub repository.
+(:meth:`HttpHubClient.create_project`) for the checkout's git repository.
 
 A pull resolves its reference to a job (:meth:`HubRemote._resolve`): a job id (a UUID, or
 ``owner/repo/<uuid>``, which :meth:`HubRemote.job_id` checks against the checkout's GitHub
@@ -86,7 +86,6 @@ from fxtr.project.config import REQUIRED, Project, RemoteConfig, Setting
 from fxtr.project.environment import Environment
 from fxtr.project.job_record import MAX_RECORD_FILE_BYTES, RecordFile
 from fxtr.project.remotes import (
-    JOB_VISIBILITIES,
     Download,
     PushedJob,
     Remote,
@@ -170,13 +169,11 @@ class JobState:
         record_cid: The hub's record cid of the job: the root of the record it would export now.
         attachments: What the last push said was sent beside the record
             (``_Attachments.identity``), or ``None`` when nothing was.
-        visibility: Who may read the job, or ``None`` when the hub does not report it.
     """
 
     job_id: str
     record_cid: str
     attachments: str | None
-    visibility: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,7 +187,6 @@ class Upload:
         offset: How many bytes of the file the hub has.
         record_cid: The hub's record cid of the job as the sync committed it, once ``synced``.
         error: Why it failed, as the hub's error code and message, once ``failed``.
-        visibility: The synced job's visibility reported by the hub, or ``None`` when absent.
     """
 
     id: str
@@ -198,7 +194,6 @@ class Upload:
     offset: int
     record_cid: str | None = None
     error: tuple[str, str] | None = None
-    visibility: str | None = None
 
 
 class HubClient(abc.ABC):
@@ -232,17 +227,14 @@ class HubClient(abc.ABC):
         """Send the file from ``offset`` to its end."""
 
     @abc.abstractmethod
-    async def publish(
-        self, upload_id: str, expected_record_cid: str | None, visibility: str | None = None
-    ) -> Upload:
+    async def publish(self, upload_id: str, expected_record_cid: str | None) -> Upload:
         """Ask the hub to merge a complete upload into the job, if the hub's record cid of the
-        job is still ``expected_record_cid`` (``None``: the project holds nothing of the job).
-        If the project holds nothing of the job, the job gets ``visibility`` (``None``:
-        ``shared``)."""
+        job is still ``expected_record_cid`` (``None``: the project holds nothing of the job)."""
 
     @abc.abstractmethod
-    async def set_job_visibility(self, job_id: JobID, visibility: str) -> None:
-        """Change who may read a job the hub holds: ``shared``, ``private``, or ``public``."""
+    async def set_project_visibility(self, visibility: str) -> None:
+        """Change who reads the project and its jobs: ``private`` (the people with a role on
+        the project) or ``public`` (anyone)."""
 
     @abc.abstractmethod
     async def create_bundle(self, bundle: ViewBundle, commit: str | None = None) -> str:
@@ -301,7 +293,7 @@ class HubRemote(Remote):
         self.hub = hub
         self.publish_timeout = publish_timeout
 
-    async def check_push(self, tags: Sequence[str], visibility: str | None) -> None:
+    async def check_push(self, tags: Sequence[str]) -> None:
         for name in tags:
             check_tag(name)
         await self.hub.check_push()
@@ -314,7 +306,6 @@ class HubRemote(Remote):
         path: Path,
         *,
         tags: Sequence[str],
-        visibility: str | None,
     ) -> PushedJob:
         commit = _job_commit(file)
         if commit is None:
@@ -335,22 +326,11 @@ class HubRemote(Remote):
             # cid alone does not say so: other attachments go with the same record. A checkout
             # with no built bundle (``views/dist`` is not committed) has no say on them.
             version, unchanged = held.record_cid, True
-            visible_to = held.visibility
         else:
-            synced = await self._sync(job_id, path, record_cid, expected, attachments, visibility)
+            synced = await self._sync(job_id, path, record_cid, expected, attachments)
             assert synced.record_cid is not None
             version, unchanged = synced.record_cid, False
-            visible_to = synced.visibility
-        # The job is synced now, so a failure to set a tag or the visibility names it.
-        problems: list[str] = []
-        if visibility is not None and held is not None:
-            # A job the hub holds keeps its visibility through a sync; the visibility asked
-            # for is set on it, if the pusher may.
-            try:
-                await self.hub.set_job_visibility(job_id, visibility)
-                visible_to = visibility
-            except HubRequestError as exc:
-                problems.append(f"its visibility was not set to {visibility} ({exc})")
+        # The job is synced now, so a failure to set a tag names it.
         not_set: list[str] = []
         for tag in tags:
             try:
@@ -359,10 +339,9 @@ class HubRemote(Remote):
             except RemoteError as exc:
                 not_set.append(f"{tag} ({exc})")
         if not_set:
-            problems.append(f"these tags were not set: {'; '.join(not_set)}")
-        if problems:
             raise RemoteError(
-                f"Job {job_id} was pushed to {self.name} ({version}), but {', and '.join(problems)}"
+                f"Job {job_id} was pushed to {self.name} ({version}), but these tags were not"
+                f" set: {'; '.join(not_set)}"
             )
         # A pull by the job's id gets the job as the hub holds it, which this push is now, so
         # the job's id is the reference; the hub's record cid says what that is.
@@ -373,7 +352,6 @@ class HubRemote(Remote):
             str(job_id),
             version,
             unchanged=unchanged,
-            visibility=visible_to,
             url=self._job_page(job_id),
         )
 
@@ -382,14 +360,14 @@ class HubRemote(Remote):
         settings = self.config.settings
         return f"{_normal_url(str(settings['url']))}/projects/{settings['project']}/jobs/{job_id}"
 
-    async def set_visibility(self, job_id: JobID, visibility: str) -> None:
-        """Change who may read a job this hub holds: ``shared`` with the repository's readers,
-        ``private`` to its owner, or ``public`` (see the hub's rules on who may change it).
+    async def set_visibility(self, visibility: str) -> None:
+        """Change who reads this remote's hub project and its jobs: ``private`` (the people
+        with a role on the project) or ``public`` (anyone). Only a project admin can change it.
 
         Raises:
             RemoteError: If the hub refuses the change.
         """
-        await self.hub.set_job_visibility(job_id, visibility)
+        await self.hub.set_project_visibility(visibility)
 
     def _bundle(self) -> ViewBundle | None:
         """The project's built view bundle as it is now, or ``None`` when the project has none
@@ -412,7 +390,6 @@ class HubRemote(Remote):
         record_cid: str,
         expected_record_cid: str | None,
         attachments: _Attachments,
-        visibility: str | None = None,
     ) -> Upload:
         """Upload and merge the record, expecting ``expected_record_cid``. Return the synced
         upload receipt, including the record CID committed by the sync.
@@ -432,9 +409,7 @@ class HubRemote(Remote):
         identity = attachments.identity
 
         def key_after(upload: str | None) -> str:
-            return _upload_key(
-                digest, expected_record_cid, identity, after=upload, visibility=visibility
-            )
+            return _upload_key(digest, expected_record_cid, identity, after=upload)
 
         key = key_after(None)
         passed_over: set[str] = set()
@@ -459,9 +434,7 @@ class HubRemote(Remote):
                 key = key_after(upload.id)
                 continue
             try:
-                upload = await self._finish(
-                    upload, path, size, expected_record_cid, attachments, visibility
-                )
+                upload = await self._finish(upload, path, size, expected_record_cid, attachments)
             except HubRequestError as exc:
                 if exc.code == "record_conflict":
                     raise self._record_conflict(job_id, str(exc)) from exc
@@ -508,11 +481,9 @@ class HubRemote(Remote):
         size: int,
         expected_record_cid: str | None,
         attachments: _Attachments,
-        visibility: str | None,
     ) -> Upload:
-        """Send what the hub lacks of a receiving upload and what goes beside it, publish it
-        (with the visibility its job gets if the hub holds nothing of the job), and wait until
-        it is synced or failed, or the timeout passes."""
+        """Send what the hub lacks of a receiving upload and what goes beside it, publish it,
+        and wait until it is synced or failed, or the timeout passes."""
         if upload.state == "receiving":
             if upload.offset < size:
                 logger.info("uploading it to %s: %s", self.name, _size(size))
@@ -523,7 +494,7 @@ class HubRemote(Remote):
                     logger.info("uploading the project's view bundle")
                     bundle_id = await self.hub.create_bundle(attachments.bundle)
                 await self.hub.set_attachments(upload.id, bundle_id, attachments.identity)
-            upload = await self.hub.publish(upload.id, expected_record_cid, visibility)
+            upload = await self.hub.publish(upload.id, expected_record_cid)
         # The hub syncs a small upload within a second or so of the request; asking again at
         # these intervals finds that out soon after, and a long wait costs one small request a
         # second.
@@ -565,7 +536,7 @@ class HubRemote(Remote):
     async def job_id(self, ref: str) -> JobID:
         """Parse a job id: a UUID, or ``owner/repo/<uuid>`` or ``repo/<uuid>``.
 
-        A repository before the UUID is checked against the checkout's GitHub repository
+        A repository before the UUID is checked against the checkout's git repository
         (compared without case). It never selects the hub project: that comes from the remote's
         configuration.
 
@@ -580,7 +551,10 @@ class HubRemote(Remote):
             raise RemoteError("Expected a job UUID or owner/repo/<job-id>")
         if separator:
             url, _ = await self.environment.repository_binding(self.project.root, self.git_remote)
-            expected = github_repository(url)
+            scp = _SCP_URL.fullmatch(url)
+            path = scp["path"] if scp else urllib.parse.urlsplit(url).path
+            segments = path.strip("/").removesuffix(".git").split("/")
+            expected = "/".join(segments[-2:])
             if repository.casefold() not in (
                 expected.casefold(),
                 expected.rsplit("/", 1)[-1].casefold(),
@@ -624,13 +598,9 @@ def _upload_key(
     attachments: str | None,
     *,
     after: str | None,
-    visibility: str | None = None,
 ) -> str:
-    """The idempotency key of an upload of the record file whose SHA-256 is ``digest``. A push
-    that asks for a visibility is another request than one that does not, or asks for another."""
+    """The idempotency key of an upload of the record file whose SHA-256 is ``digest``."""
     text = f"{digest}\n{expected_record_cid or ''}\n{attachments or ''}\n{after or ''}"
-    if visibility is not None:
-        text += f"\nvisibility:{visibility}"
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -766,6 +736,53 @@ def _ssh_hostname(host: str) -> str:
         if setting == "hostname":
             return value
     return host
+
+
+def hub_repository(url: str, *, explicit: bool) -> str:
+    """Read a GitHub name or a credential-free HTTPS clone URL for project creation. A github.com
+    URL gives the repository's GitHub owner/name."""
+    if explicit and ":" not in url and not url.startswith(("/", ".")):
+        return url
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme in ("https", "http") and parts.hostname != "github.com":
+            return git_clone_url(url)
+    except ValueError as exc:
+        raise RemoteError("Give --repository a valid HTTPS clone URL") from exc
+    try:
+        return github_repository(url)
+    except RemoteError as exc:
+        raise RemoteError(
+            "Give --repository the repository's HTTPS clone URL or its GitHub owner/name"
+        ) from exc
+
+
+def git_clone_url(url: str) -> str:
+    """Check a git remote's clone URL for project creation, and return it without the
+    credentials it may carry, which must not reach the hub.
+
+    An HTTP URL passes too. Which servers the hub reads is the hub's rule: an HTTPS server at a
+    public address, and also the internal servers its operator names, which can serve plain
+    HTTP. The hub refuses any other URL and says why.
+
+    Raises:
+        RemoteError: If ``url`` is not an HTTPS or HTTP URL, or if it has a query or a fragment.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("https", "http"):
+            raise RemoteError("Give the git remote's HTTPS clone URL")
+        if (
+            not parts.hostname
+            or any(c in url for c in "\\?#")
+            or any(c.isspace() or ord(c) < 32 for c in url)
+        ):
+            raise RemoteError("Give an HTTPS clone URL without credentials, a query, or a fragment")
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        authority = host if parts.port is None else f"{host}:{parts.port}"
+        return parts._replace(netloc=authority).geturl()
+    except ValueError as exc:
+        raise RemoteError("Give --repository a valid HTTPS clone URL") from exc
 
 
 def github_repository(url: str) -> str:
@@ -978,15 +995,22 @@ class HttpHubClient(HubClient):
         self.timeout = timeout
 
     async def create_project(
-        self, name: str, repository: str, project_path: str, *, another: bool = False
+        self,
+        name: str,
+        repository: str,
+        project_path: str,
+        *,
+        another: bool = False,
+        credential: tuple[str, str] | None = None,
     ) -> str:
         """Make a hub project of a repository and return its id. The signed-in account must be
         able to read the repository, and becomes the project's admin.
 
         Args:
             name: The project's name, shown on the hub.
-            repository: The repository: ``owner/name`` on GitHub, or the id a development hub's
-                configuration gives it.
+            repository: A git HTTPS clone URL, a GitHub owner/name, or a configured
+                repository id on a development hub.
+            credential: The git remote's HTTP Basic username and read token.
             project_path: The directory of the repository the project is made from, relative
                 to its root. The hub shows it with the project.
             another: Make the project even if this directory of the repository has one.
@@ -1008,6 +1032,16 @@ class HttpHubClient(HubClient):
             body={
                 "name": name,
                 "repository_id": repository,
+                **(
+                    {"repository_kind": "git"}
+                    if repository.startswith(("https://", "http://"))
+                    else {}
+                ),
+                **(
+                    {"credential": {"username": credential[0], "secret": credential[1]}}
+                    if credential
+                    else {}
+                ),
                 "project_path": project_path,
                 **({"another": True} if another else {}),
             },
@@ -1032,21 +1066,24 @@ class HttpHubClient(HubClient):
         role = project.optional("role", str)
         if role in ("contributor", "maintainer", "admin"):
             return
-        needs = (
-            "pushing needs the contributor role or above (write access to the project's repository)"
-        )
+        needs = "pushing needs the contributor role or above"
+        ask = "ask a project admin for the contributor role"
         connect = f"connect with an account that has it: fxtr hub login {self.url}"
         if role is not None:
             raise RemoteError(
                 f"Your account has the {role} role on the hub project of remote"
-                f" {self.remote!r}, and {needs}. Ask a repository admin for access, or {connect}"
+                f" {self.remote!r}, and {needs}. {ask.capitalize()}, or {connect}"
             )
-        # A project with a public job reads without a role when the hub could not check the
-        # account's repository access, so no role is not always a refusal.
+        if project.optional("repository_kind", str) == "git":
+            raise RemoteError(
+                f"Pushing to {self.remote!r} needs contributor access. {ask.capitalize()}."
+            )
+        # A public project reads without a role, so no role is not always a refusal: the hub
+        # may have been unable to ask the repository host.
         raise RemoteError(
             f"The hub gave your account no role on the hub project of remote {self.remote!r},"
-            f" and {needs}. If you have write access, the hub may not have been able to check"
-            " it just now: try again. Otherwise ask a repository admin for access, or"
+            f" and {needs}. If you have write access to the repository on GitHub, the"
+            f" hub may not have been able to check it just now: try again. Otherwise {ask}, or"
             f" {connect}"
         )
 
@@ -1102,18 +1139,12 @@ class HttpHubClient(HubClient):
                 logger.info("uploaded %s (%d%%)", sent, upload.offset * 100 // size)
             offset = upload.offset
 
-    async def publish(
-        self, upload_id: str, expected_record_cid: str | None, visibility: str | None = None
-    ) -> Upload:
-        body: dict[str, object] = {"expected_record_cid": expected_record_cid}
-        if visibility is not None:
-            body["visibility"] = visibility
+    async def publish(self, upload_id: str, expected_record_cid: str | None) -> Upload:
+        body = {"expected_record_cid": expected_record_cid}
         return _upload(await self._json("POST", f"/v1/uploads/{upload_id}/publish", body=body))
 
-    async def set_job_visibility(self, job_id: JobID, visibility: str) -> None:
-        await self._json(
-            "PUT", f"{self._project_path}/jobs/{job_id}/visibility", body={"visibility": visibility}
-        )
+    async def set_project_visibility(self, visibility: str) -> None:
+        await self._json("PUT", f"{self._project_path}/visibility", body={"visibility": visibility})
 
     async def create_bundle(self, bundle: ViewBundle, commit: str | None = None) -> str:
         route = f"{self._project_path}/bundles"
@@ -1393,7 +1424,6 @@ def _job_state(answer: _Answer) -> JobState:
         answer.field("job_id", str),
         answer.field("record_cid", str),
         answer.optional("attachments", str),
-        answer.optional("visibility", str),
     )
 
 
@@ -1405,7 +1435,6 @@ def _upload(answer: _Answer) -> Upload:
         offset=answer.optional("offset", int) or 0,
         record_cid=answer.optional("record_cid", str),
         error=None if error is None else (error.field("code", str), error.field("message", str)),
-        visibility=answer.optional("visibility", str),
     )
 
 
@@ -1437,7 +1466,6 @@ register_kind("hub", HUB_SETTINGS, build)
 
 __all__ = [
     "HUB_SETTINGS",
-    "JOB_VISIBILITIES",
     "TOKEN_ENV_VAR",
     "HttpHubClient",
     "HubClient",

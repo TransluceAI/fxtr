@@ -44,14 +44,18 @@ _LINE = re.compile(r"<\|L(\d+)\|>(.*)")
 
 
 def transcript_lines(text: str) -> list[tuple[str, str, str]]:
-    """The (role, address, text) of each labelled line of a transcript as the judge reads it."""
+    """The (role, address, text) of each labelled line of a transcript as the judge reads it.
+
+    Each address has one anchor: the line's text up to its first double quote.
+    """
     lines: list[tuple[str, str, str]] = []
     block, role = "", ""
     for line in text.splitlines():
         if found := _BLOCK.fullmatch(line):
             block, role = found.group(1), found.group(2)
         elif found := _LINE.match(line):
-            lines.append((role, f"B{block}L{found.group(1)}", found.group(2)))
+            anchor = found.group(2).split('"')[0].strip()
+            lines.append((role, f'B{block}L{found.group(1)} "{anchor}"', found.group(2)))
     return lines
 
 
@@ -205,7 +209,7 @@ async def test_conversations_are_held_turned_into_transcripts_and_judged(
         for citation in judgment.citations:
             assert citation.entity_id == transcript_id
             assert citation.address_in_entity is not None
-            assert re.fullmatch(r"B\d+L\d+", citation.address_in_entity)
+            assert re.fullmatch(r'B\d+L\d+ "[^"]+"', citation.address_in_entity)
         assert (
             any(c.path_to_output_field == ("first_violation",) for c in judgment.citations)
             is expected

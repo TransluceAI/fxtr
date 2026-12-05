@@ -32,7 +32,7 @@ def _request(*states: DynamicData) -> ModelRequest:
             AssistantMessage(
                 content=(
                     *(
-                        ContentReasoning(text="hm", form="summary", reasoning_state=s)
+                        ContentReasoning(reasoning=None, summary="hm", reasoning_state=s)
                         for s in states
                     ),
                     ContentText(text="ok"),
@@ -54,7 +54,7 @@ def test_a_block_whose_state_the_destination_rejects_is_removed_and_named() -> N
     assistant = stripped.context[1]
     assert isinstance(assistant, AssistantMessage)
     assert assistant.content == (
-        ContentReasoning(text="hm", form="summary", reasoning_state=_OWN),
+        ContentReasoning(reasoning=None, summary="hm", reasoning_state=_OWN),
         ContentText(text="ok"),
     )
 

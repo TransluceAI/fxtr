@@ -122,26 +122,64 @@ def drop_foreign_reasoning(
         adaptation.request = request
 
 
-def drop_stateless_reasoning(adaptation: AdaptedRequestBuilder, what: str) -> None:
-    """Remove reasoning that carries no state, for a dialect that takes reasoning back only with
-    its own provider's state; `what` names that state. Each form is its own loss: the model's own
-    reasoning text (`full`) is `literal_reasoning`, a summary `unsigned_reasoning`, a redaction
-    `redacted_reasoning`."""
-    for form, code, noun in (
-        ("full", "literal_reasoning", "reasoning text block(s)"),
-        ("summary", "unsigned_reasoning", "reasoning summary block(s)"),
-        ("redacted", "redacted_reasoning", "redacted reasoning block(s)"),
-    ):
-        drop_assistant_blocks(
-            adaptation,
-            lambda block, form=form: (
-                isinstance(block, ContentReasoning)
-                and block.reasoning_state is None
-                and block.form == form
-            ),
-            code,
-            f"{noun} with no {what}",
+def drop_stateless_reasoning(
+    adaptation: AdaptedRequestBuilder,
+    *,
+    reasoning_loss: str | None,
+    summary_loss: str | None,
+    redaction_loss: str | None,
+) -> None:
+    """Remove, from reasoning blocks that carry no state, what a dialect does not take back
+    without state.
+
+    Each argument is for one part of a block. It is the noun of the loss to record when the
+    part is removed, such as "reasoning summary block(s) with no state". None keeps the part,
+    so there is no loss.
+
+    Args:
+        reasoning_loss: For the model's own reasoning. The loss code is `literal_reasoning`.
+        summary_loss: For the summary. The loss code is `unsigned_reasoning`. A block with no
+            text and no state counts as a summary with no text.
+        redaction_loss: For a redacted block. The loss code is `redacted_reasoning`.
+
+    A block that is left with no text is removed whole. A block with state is not changed.
+    """
+    counts = {"literal_reasoning": 0, "unsigned_reasoning": 0, "redacted_reasoning": 0}
+
+    def adapted(block: Content) -> Content | None:
+        if not isinstance(block, ContentReasoning) or block.reasoning_state is not None:
+            return block
+        if block.redacted:
+            if redaction_loss is None:
+                return block
+            counts["redacted_reasoning"] += 1
+            return None
+        drop_reasoning = reasoning_loss is not None and block.reasoning is not None
+        # A block with neither text is what a summary with no text decodes to.
+        drop_summary = summary_loss is not None and (
+            block.summary is not None or block.reasoning is None
         )
+        counts["literal_reasoning"] += drop_reasoning
+        counts["unsigned_reasoning"] += drop_summary
+        kept_reasoning = None if drop_reasoning else block.reasoning
+        kept_summary = None if drop_summary else block.summary
+        if kept_reasoning is None and kept_summary is None and (drop_reasoning or drop_summary):
+            return None
+        return dataclasses.replace(block, reasoning=kept_reasoning, summary=kept_summary)
+
+    context: list[ChatMessage] = []
+    for message in adaptation.request.context:
+        if isinstance(message, AssistantMessage):
+            kept = tuple(b for b in map(adapted, message.content) if b is not None)
+            if kept != message.content:
+                message = dataclasses.replace(message, content=kept)
+        context.append(message)
+    losses = (reasoning_loss, summary_loss, redaction_loss)
+    for (code, n), noun in zip(counts.items(), losses, strict=True):
+        if n and noun is not None:
+            adaptation.count(code, noun, n=n)
+    if any(counts.values()):
+        adaptation.request = dataclasses.replace(adaptation.request, context=tuple(context))
 
 
 def tool_results_first(adaptation: AdaptedRequestBuilder) -> None:

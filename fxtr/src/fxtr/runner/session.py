@@ -1,12 +1,13 @@
 """The worker's session with its host: the boundary between running user functions and the system.
 
-A *worker* is whatever runs user step and workflow bodies: a task in the host's own process, or a
-process elsewhere. It does not own any experiment state; it talks to its *host*, whatever owns that
-state and drives attempts, through a **run session**: the session for one *run*, one execution of
-one attempt's body. The host creates a session per run and hands it to whatever executes the body;
-the contexts of :mod:`fxtr.runner.contexts` are written against it and the body's code talks to
-nothing else. The host's machinery is behind this protocol and is not the worker's concern: the
-host is responsible for driving attempts, and may wait on, cancel, or replay them as it sees fit.
+A *worker* is the code that runs user step and workflow bodies. The runner runs these bodies in
+tasks of the host's own process. The protocol does not rely on this. A worker does not own any
+experiment state; it talks to its *host*, whatever owns that state and drives attempts, through a
+**run session**: the session for one *run*, one execution of one attempt's body. The host creates
+a session per run and hands it to whatever executes the body; the contexts of
+:mod:`fxtr.runner.contexts` are written against it and the body's code talks to nothing else. The
+host's machinery is behind this protocol and is not the worker's concern: the host is responsible
+for driving attempts, and may wait on, cancel, or replay them as it sees fit.
 
 The two kinds are :class:`WorkflowRunSession` and :class:`StepRunSession` (the union
 :data:`RunSession`); a wrong-kind call is a type error rather than a refusal.
@@ -15,9 +16,9 @@ The vocabulary:
 
 * An **attempt** is one call of a user function served through the system. A run is one execution
   of an attempt's body, in one mode (see :mod:`fxtr.runner.assembly`), and its
-  :attr:`~RunSessionBase.run_id` is the :data:`AttemptID` the worker knows it by, for display and
-  for a multiplexed host to route calls by. Everything the run does is attributed to the attempt:
-  the nodes it creates, the values it observes, the entities it stores.
+  :attr:`~RunSessionBase.run_id` is the :data:`AttemptID` the worker knows it by. Everything the
+  run does is attributed to the attempt: the nodes it creates, the values it observes, the
+  entities it stores.
 * An **assignment** says what to run: a :class:`StepAssignment` names a step and its concrete
   inputs; a :class:`WorkflowAssignment` names a workflow, its position in the experiment, and its
   inputs as tokenized nodes. Every run session carries the assignment it executes.
@@ -41,8 +42,7 @@ session are ones the session handed it in the same attempt (a step assignment's 
 of ``store_raw_data``, ids inside loaded data and observed arrays). Arrays that cross the boundary
 as values (``emit_source_array`` and ``complete_step`` going out, ``observe`` coming back) are the
 host's to store or serve, and the worker never learns an id for them. This is an obligation the
-worker meets; across the wire the remote adapter also checks it
-(:mod:`fxtr.runner.experimental.remote.known_ids`).
+worker meets.
 
 The protocol is message passing throughout, so an implementation can be a proxy to a remote
 service and neither side is tied to the other's concurrency machinery: every method is a request.
@@ -72,11 +72,6 @@ worker's: the host only learns outcomes through the reports above.
 of :mod:`fxtr.experiment.workflows`: ``/``-joined (:func:`~fxtr.experiment.workflows.join_path`),
 with the mapped key appended as ``[dim:value,...]``
 (:func:`~fxtr.experiment.workflows.append_mapped_key`), e.g. ``root/sample[prompt:3,split:"a"]``.
-
-The same vocabulary exists in a multiplexed form, for a worker that runs many attempts over one
-message stream: :class:`~fxtr.runner.experimental.multiplexed.WorkerSession` is this protocol with
-the attempt id as an argument to every call, and a host implementing it forwards each call to the
-run session the attempt id names.
 """
 
 from __future__ import annotations
@@ -220,8 +215,7 @@ class RunSessionBase(Protocol):
 
     @property
     def run_id(self) -> AttemptID:
-        """The id the worker knows the run by: for display, and for a multiplexed host to route
-        calls by."""
+        """The id the worker knows the run by."""
         ...
 
     def log_message(self, message: str) -> None:

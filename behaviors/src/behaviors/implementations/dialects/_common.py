@@ -68,6 +68,27 @@ def merge_provider_params(body: dict[str, Any], extra: Mapping[str, Any]) -> Non
         body[key] = copy.deepcopy(value)
 
 
+def claim_stream_field(body: dict[str, Any], streaming: bool) -> None:
+    """Set the body's `stream` field from `streaming`, after every other source has merged into
+    the body.
+
+    The transport reads the response as a stream or as one whole body, as `streaming` says. So
+    the codec owns this field, and a request's provider parameters or a configured `extra_body`
+    must not set it.
+
+    Raises:
+        CodecError: If something has already put a `stream` field in the body.
+    """
+    if "stream" in body:
+        raise CodecError(
+            "the request sets `stream`, which the model API sets for the transport it uses; "
+            "remove it from SamplingParams.extra or extra_body, and choose streaming with "
+            "generate_with_events or the API's stream_in_generate"
+        )
+    if streaming:
+        body["stream"] = True
+
+
 def apply_declared_defaults(body: dict[str, Any], defaults: Mapping[str, Any]) -> None:
     """Fill `defaults` in where `body` leaves the key absent (never overriding a value)."""
     for key, value in defaults.items():
@@ -479,8 +500,9 @@ class LossLog:
     OpenAPI schema with no JSON Schema form, `candidates` for a Gemini request for more than
     one candidate, `response_mime_type` for a Gemini response MIME type with no vocabulary form
     (`text/x.enum`), `system_role` for a Responses `system` item after the conversation began
-    (rendered back as `developer`), `unsigned_reasoning` for a reasoning item no provider could
-    verify, `unpaired_tool_output` for a tool output without a call id, and `block:<type>`,
+    (rendered back as `developer`), `unsigned_reasoning` for a reasoning item that has no
+    `reasoning_text` content and that no provider could verify, `unpaired_tool_output` for a
+    tool output without a call id, and `block:<type>`,
     `item:<type>`, `part:<type>` for a content block, input item or content part of a type the
     decoder does not know or cannot place (a Gemini thought part outside a model turn). These
     are semantic: what the vocabulary cannot hold, the subject is not asked. The one delivery-only

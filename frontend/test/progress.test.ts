@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { aggregate, countStates, describeCounts, jobGlyph, runStateOf, workflowProgress, type Counts, type RunState } from '../src/lib/progress'
+import { aggregate, countStates, describeCounts, jobGlyph, runStateOf, runStatusWords, workflowProgress, type Counts, type RunState } from '../src/lib/progress'
 
 describe('run state', () => {
   it('folds every backend state into a run state and rejects unknown ones', () => {
@@ -58,5 +58,22 @@ describe('workflowProgress', () => {
   it('is whole with no runs unless the workflow is live', () => {
     expect(workflowProgress([], false)).toBe(1)
     expect(workflowProgress([], true)).toBe(0)
+  })
+})
+
+describe('a run\'s status in words', () => {
+  const counts = (partial: Partial<Counts>): Counts => ({ total: 0, done: 0, running: 0, queued: 0, failed: 0, stopped: 0, ...partial })
+  it('shows the running count for runs of any size with running or queued work', () => {
+    expect(runStatusWords(counts({ total: 200, done: 86, running: 4, queued: 110 }))).toBe('43% · 4 running')
+    expect(runStatusWords(counts({ total: 200, done: 60, failed: 4, running: 4, queued: 132 }))).toBe('32% · 4 running · 4 failed')
+    expect(runStatusWords(counts({ total: 10, done: 8, stopped: 2 }))).toBe('80% · 2 stopped')
+    expect(runStatusWords(counts({ total: 10, done: 9, failed: 1 }))).toBe('done · 1 failed')
+    expect(runStatusWords(counts({ total: 10, done: 6, failed: 4 }))).toBe('done · 4 of 10 failed')
+    expect(runStatusWords(counts({ total: 0 }))).toBe('waiting')
+    expect(runStatusWords(counts({ total: 1, running: 1 }))).toBe('0% · 1 running')
+    expect(runStatusWords(counts({ total: 1, queued: 1 }))).toBe('0% · 0 running')
+    expect(runStatusWords(counts({ total: 1, done: 1 }))).toBe('done')
+    expect(runStatusWords(counts({ total: 1, failed: 1 }))).toBe('done · 1 of 1 failed')
+    expect(runStatusWords(counts({ total: 1, stopped: 1 }))).toBe('0% · 1 stopped')
   })
 })

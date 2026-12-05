@@ -129,7 +129,12 @@
   background: var(--bg);
   box-shadow: var(--shadow-lg);
 }
-.popover-arrow { fill: var(--bg); }
+/* A popover's arrow carries its card's border around it. Radix turns the arrow so its base, the
+   top of its own box, faces the card on whichever side, and places it just past the card's 1px
+   border: pulled back 1px, its fill covers the border along its base, so the card opens into it.
+   A shadow cast away from the card draws the border along its two slanting sides (1.4px down is
+   about 1px across the 45° sides of the default 10×5 arrow). */
+.popover-arrow { margin-top: -1px; fill: var(--bg); filter: drop-shadow(0 1.4px 0 var(--line-strong)); }
 /* A hover preview (`HoverPreview`) lets the pointer through, it and the wrapper Radix positions it
    in, so the pointer on it is on what is behind it, and leaving the trigger closes it. */
 .hover-preview, [data-radix-popper-content-wrapper]:has(> .hover-preview) { pointer-events: none; }
@@ -223,4 +228,3 @@
 .pagination-loading { display: grid; place-items: center; margin-right: 4px; }
 .pagination-loading svg { animation: pagination-spin .8s linear infinite; }
 @keyframes pagination-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .pagination-loading svg { animation: none; } }

@@ -5,10 +5,12 @@
  * Columns narrower together than the detail view leave the rest of it empty; wider, they run on
  * past its right edge (and `TRAILING_GUTTER` beyond, so the last one's edge can be grabbed), and
  * scrolling sideways over them (a trackpad, Shift and the wheel, or the bar at their foot) slides
- * them left, over the trace, until the last column is in view. Opening a panel never slides them
- * further over the trace (only back, to show its column's left edge). When the columns shrink (panels
- * closed or replaced), the slide is kept, so nothing on screen moves and the room they left at the
- * right stays empty until scrolled back left. A resize held at the screen's edge
+ * them left, over the trace, until the last column is in view. A box in a panel that can scroll
+ * further sideways (a wide table) takes the scroll before the columns do, and a wheel gesture stays
+ * with what it started on, including while its dominant axis changes. Opening a panel never slides
+ * them further over the trace (only back, to show its column's left edge). When the columns shrink
+ * (panels closed or replaced), the slide is kept, so nothing on screen moves and the room they left
+ * at the right stays empty until scrolled back left. A resize held at the screen's edge
  * slides them along as the column grows (`ResizeHandle`). Each column stacks its panels top to
  * bottom, sized as `panelSizing.ts` says (`useFitHeights`).
  *
@@ -121,23 +123,41 @@ export function ColumnsView({ state, renderPanel, onSlide }: {
 
   // Sideways wheel scrolling slides the columns; a listener of its own, since React's is passive.
   // A trackpad sends several wheel events a frame: their deltas add up into one slide a frame.
+  // Something inside a panel that can scroll further sideways (a wide table, a code block) scrolls
+  // first, and the columns slide only when it cannot. A gesture stays with what it started on, as
+  // the browser's own scrolling does: the columns keep sliding when such a box comes under the
+  // pointer as they slide, and a box scrolled to its end does not pass the rest of its gesture on
+  // to the columns.
+  const gesture = useRef<{ columns: boolean; last: number } | null>(null)
   useEffect(() => {
     const frame = frameRef.current
     if (!frame) return
     let pending = 0
     let request = 0
     const onWheel = (event: WheelEvent) => {
-      if (range <= 0) return
+      // Any wheel activity keeps the current gesture alive, including vertical movement.
+      let ongoing = gesture.current
+      if (ongoing && event.timeStamp - ongoing.last > GESTURE_GAP_MS) ongoing = null
+      if (ongoing) ongoing.last = event.timeStamp
+      gesture.current = ongoing
+
+      if (event.defaultPrevented || range <= 0) return
       const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY)
       if (!sideways && !event.shiftKey) return
+      const delta = sideways ? event.deltaX : event.deltaY
+      if (!ongoing) {
+        ongoing = { columns: !scrollsInside(event.target, frame, delta), last: event.timeStamp }
+        gesture.current = ongoing
+      }
+      if (!ongoing.columns) return
       event.preventDefault()
-      pending += sideways ? event.deltaX : event.deltaY
+      pending += delta
       if (request !== 0) return
       request = requestAnimationFrame(() => {
-        const delta = pending
+        const step = pending
         pending = 0
         request = 0
-        setSlide((current) => clamp(current + delta, 0, Math.max(overflow, current)))
+        setSlide((current) => clamp(current + step, 0, Math.max(overflow, current)))
       })
     }
     frame.addEventListener('wheel', onWheel, { passive: false })
@@ -541,6 +561,33 @@ function revealScroll(column: HTMLElement, panel: HTMLElement): number {
   const below = top + wanted - column.clientHeight
   if (below <= 0) return 0
   return Math.min(below + PANEL_GAP, top - PANEL_GAP)
+}
+
+/** How long the wheel must rest before a sideways event can choose a new scroll target, in ms. */
+const GESTURE_GAP_MS = 250
+
+/**
+ * Whether a box inside a panel can scroll further sideways for a wheel event. The function examines
+ * the boxes from `target` up to `frame`, not `frame` itself.
+ *
+ * Args:
+ *   target: The element the wheel event is over.
+ *   frame: The columns' window.
+ *   delta: The event's sideways distance. A positive value scrolls right.
+ *
+ * Returns:
+ *   True if one of the boxes scrolls sideways (its `overflow-x` is `auto` or `scroll`) and is not
+ *   at its end in the direction of `delta`. The browser then scrolls that box.
+ */
+function scrollsInside(target: EventTarget | null, frame: HTMLElement, delta: number): boolean {
+  for (let box = target instanceof Element ? target : null; box && box !== frame; box = box.parentElement) {
+    const room = box.scrollWidth - box.clientWidth
+    if (room < 1) continue
+    const { overflowX } = getComputedStyle(box)
+    if (overflowX !== 'auto' && overflowX !== 'scroll') continue
+    if (delta > 0 ? box.scrollLeft < room - 0.5 : box.scrollLeft > 0.5) return true
+  }
+  return false
 }
 
 /** Where on screen what `frame` shows is cut off at the left: the left edge of the nearest box

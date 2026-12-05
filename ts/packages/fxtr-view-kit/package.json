@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Building blocks for fxtr renderer authors: the kind label, field lists, chat message lists, invocation heads and outcomes, the one-invocation and each-invocation adapters, LoadEach, a sortable and filterable data table, chart frames, legends, chart colours, controls, number formatting, stored UI state, and small text helpers.",
   "exports": {
-    ".": "./src/index.tsx"
+    ".": "./src/index.tsx",
+    "./json_text": "./src/json_text.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

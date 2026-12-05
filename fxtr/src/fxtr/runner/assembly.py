@@ -13,8 +13,7 @@ the token table, the mode) and implements every session method as "translate tok
 dispatch to the attempt by mode". The attempt is any object satisfying
 :class:`WorkflowAttemptOps` / :class:`StepAttemptOps`, the identity-based operations a backend
 provides; it knows nothing about run ids or tokens, and outlives its runs. How a run is executed
-(the body in this process, or a worker elsewhere fed over a message stream) is the executor's
-business (:mod:`fxtr.runner.driver`).
+is the executor's business (:mod:`fxtr.runner.driver`).
 
 **Assembly.** The worker never holds a node: it describes each with an ``emit_<kind>`` call whose
 node arguments are tokens (:data:`~fxtr.runner.session.NodeToken`), names the new node with a token

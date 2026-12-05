@@ -87,7 +87,6 @@ from fxtr.runner.postgres.debug_web.events import (
     same_origin,
     serve_events,
 )
-from fxtr.runner.postgres.debug_web.git_history import read_history
 from fxtr.runner.postgres.debug_web.output import OutputStore
 from fxtr.runner.postgres.debug_web.reader import ViewerReader
 from fxtr.runner.postgres.debug_web.scope import JobScope
@@ -651,10 +650,12 @@ def create_app(
         await serve_events(websocket, hub)
 
     async def launches(request: Request) -> Response:
-        """Tell the open pages that a job was launched (see :mod:`.events`): JSON
-        ``{"jobId": ...}`` from no page or this viewer's own, answering how many pages heard it as
-        ``{"listeners": n}``. Being JSON, another site's page cannot send it without a CORS
-        preflight, which this server never grants."""
+        """Announce a job or ask open pages to show a viewer link.
+
+        The JSON body carries ``"jobId"`` and an optional ``"fragment"``. The response gives
+        the socket listener count as ``{"listeners": n}``. Cross-origin pages need a CORS
+        preflight to post JSON. The viewer declines those requests.
+        """
         if not same_origin(request.headers):
             return Response(
                 "only the viewer's own pages may announce a launch", 403, media_type="text/plain"
@@ -663,10 +664,10 @@ def create_app(
         if content_type.strip().lower() != "application/json":
             return Response("a launch is announced as JSON", 415, media_type="text/plain")
         try:
-            job_id = launch_request(await request.body())
+            job_id, fragment = launch_request(await request.body())
         except ValueError as exc:
             return Response(str(exc), 400, media_type="text/plain")
-        event = await launch_event(client, job_id)
+        event = await launch_event(client, job_id, fragment)
         if event is None:
             return Response(f"the project has no job {job_id}", 404, media_type="text/plain")
         return JSONResponse({"listeners": hub.publish(event)}, headers=_NO_CACHE)
@@ -675,14 +676,10 @@ def create_app(
 
     async def job_commits(_: Request) -> Response:
         """The commits the project's jobs ran at, for the job picker's commit view
-        (:func:`~.git_history.read_history`'s answer, with ``truncated``: whether the project has
-        more jobs than the :data:`~.browse.JOB_COMMITS_LIMIT` newest it places). 404 when the
-        project is in no git repository."""
-        launches = await browse.job_launches(reader, code_versions)
-        history = await read_history(client.project.root.resolve(), launches)
+        (:func:`~.browse.job_commits`). 404 when the project is in no git repository."""
+        history = await browse.job_commits(reader, client.project.root.resolve(), code_versions)
         if history is None:
             return Response("the project is not in a git repository", 404, media_type="text/plain")
-        history["truncated"] = len(launches) >= browse.JOB_COMMITS_LIMIT
         return JSONResponse(history, headers=_NO_CACHE)
 
     async def starred_jobs(_: Request) -> Response:

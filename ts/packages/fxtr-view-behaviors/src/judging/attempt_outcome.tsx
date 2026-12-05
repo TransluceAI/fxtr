@@ -20,7 +20,7 @@ function reasonText(reason: InvalidOutputReasonData): string {
 
 /** Why an attempt's answer was not accepted, a line a reason: from the list of reasons, or from
  *  the one text an attempt stored without the list holds. Empty for an accepted answer. */
-export function reasonsOf(attempt: AttemptData): string[] {
+export function reasonsOf(attempt: Pick<AttemptData, "response">): string[] {
   const listed = (attempt as { readonly invalid_output_reasons?: readonly InvalidOutputReasonData[] }).invalid_output_reasons;
   if (listed !== undefined) return listed.map(reasonText);
   const text = (attempt as { readonly invalid_output_reason?: string | null }).invalid_output_reason;

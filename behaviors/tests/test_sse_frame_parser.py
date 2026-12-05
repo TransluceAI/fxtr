@@ -1,5 +1,7 @@
 """The shared SSE frame parser and JSON helper the dialect codecs decode streams with."""
 
+import random
+
 import pytest
 
 from behaviors.implementations.dialects.codec_utils import SseFrameParser, decode_json_object
@@ -43,6 +45,38 @@ def test_unicode_line_separators_inside_data_are_kept() -> None:
     parser = SseFrameParser()
     payload = '{"text": "a\u2028b\u0085c"}'
     assert parser.feed(("data: " + payload).encode() + b"\n\n") == [(None, payload)]
+
+
+def _frames(chunks: list[bytes]) -> list[tuple[str | None, str]]:
+    parser = SseFrameParser()
+    return [frame for chunk in chunks for frame in parser.feed(chunk)] + parser.finish()
+
+
+def _cut(stream: bytes, rng: random.Random) -> list[bytes]:
+    cuts = sorted(rng.sample(range(len(stream) + 1), k=min(len(stream) + 1, rng.randint(0, 6))))
+    return [stream[a:b] for a, b in zip([0, *cuts], [*cuts, len(stream)], strict=True)]
+
+
+def test_lf_only_streams_frame_as_their_crlf_form_does() -> None:
+    # A buffer with no CR takes a plain-search path; one with a CR takes the line-ending pattern.
+    # The same lines with LF and with CRLF endings, cut anywhere, must give the same frames.
+    rng = random.Random(0)
+    lines = [
+        b"event: delta",
+        b'data: {"a": 1}',
+        b"",
+        b": comment",
+        b"data:\xe2\x80\xa8kept",
+        b"data: \xc3\xa9t\xc3\xa9",
+        b"data: \xff broken",
+        b"id: 3",
+        b"data",
+    ]
+    for _ in range(2000):
+        picked = [rng.choice(lines) for _ in range(rng.randint(0, 12))]
+        lf = b"".join(line + b"\n" for line in picked)
+        crlf = b"".join(line + b"\r\n" for line in picked)
+        assert _frames(_cut(lf, rng)) == _frames(_cut(crlf, rng)), picked
 
 
 def test_end_of_stream_terminates_a_final_frame() -> None:

@@ -21,6 +21,8 @@ ul.root { padding-left: 0; border-left: 0; }
 .key { margin-right: 6px; color: var(--fg-dim); }
 .key::after { content: ":"; }
 .str { color: var(--replica-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Before a string that holds JSON, shown as a tree (`StringNode`). */
+.jsonBadge { margin-right: 6px; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px; color: var(--fg-dim); font-family: var(--font-mono); font-size: var(--text-xs); }
 .num { color: var(--mapped-fg); }
 .null { color: var(--fg-dim); }
 .bytes { color: var(--select-fg); }
@@ -45,3 +47,6 @@ ul.root { padding-left: 0; border-left: 0; }
 .previewField dt { flex: 0 0 auto; color: var(--fg-dim); }
 .previewField dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .previewMore { margin-top: 3px; color: var(--fg-dim); }
+
+/* A highlighted piece of a string (`HighlightedString`): its colour in the page's scheme. */
+.syntaxToken { color: light-dark(var(--shiki-light), var(--shiki-dark)); }

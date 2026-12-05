@@ -45,18 +45,16 @@ def _text_of(content: tuple[Content, ...]) -> str:
 
 
 def to_docent_reasoning(block: ContentReasoning) -> DocentContentReasoning:
-    """A reasoning block as Docent shows it: the model's own reasoning, a summary of it, or a
-    redacted block. Of the provider state, only an Anthropic signature has a Docent field."""
-    if block.form == "summary":
-        signed = own_reasoning_state(block.reasoning_state, AnthropicSignature)
-        return DocentContentReasoning(
-            reasoning="",
-            summary=block.text,
-            signature=signed.signature if signed is not None else None,
-        )
-    if block.form == "redacted":
+    """A reasoning block as Docent shows it: the model's own reasoning, a summary of it, both, or
+    a redacted block. Of the provider state, only an Anthropic signature has a Docent field."""
+    if block.redacted:
         return DocentContentReasoning(reasoning="", redacted=True)
-    return DocentContentReasoning(reasoning=block.text)
+    signed = own_reasoning_state(block.reasoning_state, AnthropicSignature)
+    return DocentContentReasoning(
+        reasoning=block.reasoning or "",
+        summary=block.summary,
+        signature=signed.signature if signed is not None else None,
+    )
 
 
 def to_docent_message(message: ChatMessage) -> DocentChatMessage:

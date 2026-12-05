@@ -86,10 +86,12 @@ is not bound to). One writer per binding row, the job itself, so a request recor
 with the completion cannot fall between two writers, and a job proceeds only once its binding is
 in the ledger. Nothing here reports a step done from the cache entry; only from the binding.
 
-**Concurrency.** Transactions run at the default isolation level and take no advisory locks and no
-``FOR UPDATE``; a row is locked by a conditional ``UPDATE`` on it, which blocks behind an in-flight
+**Concurrency.** Transactions run at the default isolation level and take no advisory locks. A
+row is locked by a conditional ``UPDATE`` on it, which blocks behind an in-flight
 writer of the row and re-evaluates its predicate once that writer commits, so whoever runs second
-sees the first's result (a no-op ``SET state = state`` locks like any other). Two rules make every
+sees the first's result (a no-op ``SET state = state`` locks like any other). One statement uses
+``FOR UPDATE``: a grouped completion locks its cache entries in key order with it
+(:func:`_complete_guarded`). Two rules make every
 writer sound, and rows are always taken in this order: **the job's row, then the job attempt's
 row, then attempt rows, then the cache entry**. The order is what rules out deadlock: an eviction
 and an ending both take the job attempt row, then attempt rows; a start and a settle take the job
@@ -121,6 +123,13 @@ attempt row holds nothing above it.
   with on-conflict-do-nothing, taking it over is an update conditional on the previous current
   attempt, clearing it is a delete; and a binding is written only by its own job. No key write
   depends on a read it could race, so no per-key lock is needed.
+* *A transaction that writes at many cache keys takes them in key order.* A grouped start
+  (:func:`start_step_attempts`), a grouped completion (:func:`complete_step_attempts`), and the
+  adoption of a job's results (``LocalProjectClient.adopt_cache``, one
+  :func:`adopt_step_result` for each key) each write at many cache keys. Each locks the cache
+  entries in key order, whether a key has an entry already or not. A grouped start and a
+  grouped completion take the job attempt's row first. Two such transactions then never hold
+  an entry that the other waits for.
 
 What that gives, writer by writer: a guard and an eviction of one attempt serialize on the attempt
 row and whichever runs second sees the other's state; an ending and a settle serialize on the job
@@ -884,21 +893,24 @@ async def _running_attempt(tx: Transaction, invocation_id: InvocationID) -> Atte
     return None if row is None else _attempt(row)
 
 
-async def _failed_here(tx: Transaction, job_attempt_id: JobAttemptID, cache_key: str) -> bool:
-    """Whether the job attempt already ran a step attempt at the key that failed (it does not
-    retry within itself)."""
-    row = (
-        await tx.execute(
-            select(attempts.c.id)
+async def _keys_failed_here(
+    tx: Transaction, job_attempt_id: JobAttemptID, cache_keys: Collection[str]
+) -> set[str]:
+    """Give the keys at which the job attempt already ran a step attempt that failed. A job
+    attempt does not retry a failed step within itself."""
+    failed: set[str] = set()
+    for batch in itertools.batched(cache_keys, ledger.BATCH_SIZE):
+        rows = await tx.execute(
+            select(attempts.c.cache_key)
             .where(
                 attempts.c.owner_job_attempt_id == job_attempt_id,
-                attempts.c.cache_key == cache_key,
+                attempts.c.cache_key.in_(batch),
                 attempts.c.state == "failed",
             )
-            .limit(1)
+            .distinct()
         )
-    ).first()
-    return row is not None
+        failed.update(row.cache_key for row in rows)
+    return failed
 
 
 async def start_attempt(
@@ -935,7 +947,7 @@ async def start_attempt(
                 return None
             return await _start_workflow_attempt(tx, current, invocation_id)
         case StartStep(cache_key=cache_key):
-            return await _start_step_attempt(tx, job_attempt, cache_key)
+            return (await start_step_attempts(tx, job_attempt, [cache_key]))[cache_key]
 
 
 async def _tried_here(
@@ -1009,92 +1021,178 @@ async def _start_workflow_attempt(
     )
 
 
-async def _start_step_attempt(
+async def start_step_attempts(
     tx: Transaction,
     job_attempt: JobAttemptRecord,
-    cache_key: str,
-) -> StartedStep | None:
-    request = await ledger.get_job_step_request(tx, job_attempt.job_id, cache_key)
-    if request is None:
-        return None
+    cache_keys: Collection[str],
+) -> dict[str, StartedStep | None]:
+    """:func:`start_attempt` for the step requests at many keys of one job attempt, by key.
+
+    The rules for each key are those of :func:`start_attempt`. A key with nothing to start has
+    ``None``, and it does not change what the other keys get.
+
+    This function runs each statement once for all the keys, with one exception: a key whose
+    cache entry already exists replaces that entry in a statement of its own. Such keys are few.
+    They are the keys that an earlier attempt failed or abandoned, and the keys that overwrite a
+    cache conflict.
+
+    This function locks the cache entry of every key in key order, with one statement, before
+    it writes anything else at a cache key. That statement creates the entry of a key that has
+    none. Every transaction that writes at many cache keys takes them in key order (see the
+    module docstring), so this function and another such transaction do not wait for each other.
+
+    Args:
+        job_attempt: The job attempt, as read earlier. This function checks its state again.
+        cache_keys: The keys to start. Repeats are allowed.
+
+    Returns:
+        For each key, what was started, or ``None`` if there was nothing to start.
+    """
+    started: dict[str, StartedStep | None] = dict.fromkeys(cache_keys)
+    requests = await ledger.get_job_step_requests(tx, job_attempt.job_id, started.keys())
+    if not requests:
+        return started
     # A StartStep can be queued before this job attempt's own attempt at the key fails and be
     # handled after, and a job attempt does not retry its own failure.
-    if await _failed_here(tx, job_attempt.id, cache_key):
-        return None
-    resolution = await resolve_step(tx, job_attempt.job_id, cache_key, request.request)
-    if not isinstance(resolution, RunIt):
-        return None
-    spec = await ledger.get_step_request(tx, resolution.request)
+    failed = await _keys_failed_here(tx, job_attempt.id, requests.keys())
+    resolutions = await resolve_steps(
+        tx,
+        job_attempt.job_id,
+        {key: request.request for key, request in requests.items() if key not in failed},
+    )
+    # In key order: the order of the inserted rows is the order in which the entries are taken.
+    to_run = {
+        key: resolution
+        for key, resolution in sorted(resolutions.items())
+        if isinstance(resolution, RunIt)
+    }
+    if not to_run:
+        return started
+    specs = await ledger.get_step_requests(
+        tx, {resolution.request for resolution in to_run.values()}
+    )
     # Everything above is a plain read; the row is taken for the writes (see start_attempt).
     if not await _take_job_attempt(tx, job_attempt.id):
-        return None
-    attempt_id = AttemptID(str(uuid.uuid4()))
-    inserted = (
-        await tx.execute(
+        return started
+    attempt_ids = {key: AttemptID(str(uuid.uuid4())) for key in to_run}
+    inserted: dict[str, Row[Any]] = {}
+    # In batches: each row binds 6 values, and one statement may bind 32,767 at most.
+    for batch in itertools.batched(to_run.items(), ledger.BATCH_SIZE):
+        rows = await tx.execute(
             attempts.insert()
             .values(
-                id=attempt_uuid(attempt_id),
-                kind="step",
-                cache_key=cache_key,
-                request_cid=resolution.request.cid,
-                owner_job_attempt_id=job_attempt.id,
-                state="running",
+                [
+                    {
+                        "id": attempt_uuid(attempt_ids[key]),
+                        "kind": "step",
+                        "cache_key": key,
+                        "request_cid": resolution.request.cid,
+                        "owner_job_attempt_id": job_attempt.id,
+                        "state": "running",
+                    }
+                    for key, resolution in batch
+                ]
             )
             # The columns of _attempt_query, a new attempt having no step result.
             .returning(*attempts.c, null().label("result_cid"))
         )
-    ).one()
-    # Take the entry: create it if the key is free, or replace exactly the current attempt or the
+        inserted.update((row.cache_key, row) for row in rows)
+    # Take each entry: create it if the key is free, or replace exactly the current attempt or the
     # overwritten step result the resolution saw. Anything else means another process got there
-    # first; give the attempt back.
-    if resolution.overwrites is not None:
-        taken = await tx.execute(
-            update(step_cache)
-            .where(
-                step_cache.c.cache_key == cache_key,
-                step_cache.c.step_result_id == resolution.overwrites,
-            )
-            .values(
-                request_cid=resolution.request.cid,
-                attempt_id=attempt_uuid(attempt_id),
-                step_result_id=None,
-                updated_at=func.now(),
-            )
-        )
-        # A job that was about to take the overwritten result looks again.
-        tx.wake(step_topic(cache_key))
-    elif resolution.replaces is None:
-        taken = await tx.execute(
+    # first; that key's attempt is given back.
+    #
+    # First, one statement locks the entry of every key, in key order (``to_run`` is in key
+    # order, and one statement takes its rows in their order). A key with no entry gets its
+    # entry here, with the new attempt. A key with an entry gets an update that sets a column to
+    # the value it has, which locks the row. The conflict branch must be ``DO UPDATE``:
+    # ``DO NOTHING`` skips the row and locks nothing. Every transaction that writes at many
+    # cache keys takes them in key order (see the module docstring), so no two of them wait for
+    # each other.
+    taken: set[str] = set()
+    # PERF: one statement locks or creates the entry of every key. With one statement for each
+    # key, a group of step attempts makes one statement more for each attempt.
+    # ``test_a_group_of_free_keys_starts_in_a_fixed_number_of_statements`` counts the statements.
+    for batch in itertools.batched(to_run.items(), ledger.BATCH_SIZE):
+        rows = await tx.execute(
             tx.upsert(step_cache)
             .values(
-                cache_key=cache_key,
-                request_cid=resolution.request.cid,
-                attempt_id=attempt_uuid(attempt_id),
+                [
+                    {
+                        "cache_key": key,
+                        "request_cid": resolution.request.cid,
+                        "attempt_id": attempt_uuid(attempt_ids[key]),
+                    }
+                    for key, resolution in batch
+                ]
             )
-            .on_conflict_do_nothing(index_elements=[step_cache.c.cache_key])
+            .on_conflict_do_update(
+                index_elements=[step_cache.c.cache_key],
+                set_={"updated_at": step_cache.c.updated_at},
+            )
+            .returning(step_cache.c.cache_key, step_cache.c.attempt_id)
         )
-    else:
-        taken = await tx.execute(
-            update(step_cache)
-            .where(
-                step_cache.c.cache_key == cache_key,
-                step_cache.c.attempt_id == attempt_uuid(resolution.replaces),
-            )
-            .values(
-                request_cid=resolution.request.cid,
-                attempt_id=attempt_uuid(attempt_id),
-                updated_at=func.now(),
-            )
+        # An entry that has the new attempt was created by this statement.
+        taken.update(
+            row.cache_key
+            for row in rows
+            if row.attempt_id == attempt_uuid(attempt_ids[row.cache_key])
         )
-    if taken.rowcount == 0:
-        await tx.execute(attempts.delete().where(attempts.c.id == attempt_uuid(attempt_id)))
-        return None
-    tx.wake(job_topic(job_attempt.job_id))
-    return StartedStep(
-        attempt=_attempt(inserted),
-        step_name=spec.step_name,
-        overwrote=resolution.overwrites,
-    )
+    # Then each key whose entry was there already replaces what the resolution saw. The rows are
+    # locked, so the order of these statements does not matter.
+    overwrote: dict[str, StepResultID] = {}
+    for key, resolution in to_run.items():
+        if key in taken:
+            # The resolution saw an entry, and the entry was cleared since. The statement above
+            # created a new one.
+            continue
+        if resolution.overwrites is not None:
+            result = await tx.execute(
+                update(step_cache)
+                .where(
+                    step_cache.c.cache_key == key,
+                    step_cache.c.step_result_id == resolution.overwrites,
+                )
+                .values(
+                    request_cid=resolution.request.cid,
+                    attempt_id=attempt_uuid(attempt_ids[key]),
+                    step_result_id=None,
+                    updated_at=func.now(),
+                )
+            )
+            # A job that was about to take the overwritten result looks again.
+            tx.wake(step_topic(key))
+            if result.rowcount > 0:
+                overwrote[key] = resolution.overwrites
+        elif resolution.replaces is not None:
+            result = await tx.execute(
+                update(step_cache)
+                .where(
+                    step_cache.c.cache_key == key,
+                    step_cache.c.attempt_id == attempt_uuid(resolution.replaces),
+                )
+                .values(
+                    request_cid=resolution.request.cid,
+                    attempt_id=attempt_uuid(attempt_ids[key]),
+                    updated_at=func.now(),
+                )
+            )
+        else:
+            continue
+        if result.rowcount > 0:
+            taken.add(key)
+    refused = [attempt_uuid(attempt_ids[key]) for key in to_run if key not in taken]
+    if refused:
+        await tx.execute(attempts.delete().where(attempts.c.id.in_(refused)))
+    if taken:
+        tx.wake(job_topic(job_attempt.job_id))
+    for key in taken:
+        resolution = to_run[key]
+        started[key] = StartedStep(
+            attempt=_attempt(inserted[key]),
+            step_name=specs[resolution.request].step_name,
+            overwrote=overwrote.get(key),
+        )
+    return started
 
 
 # ---- attempts, in the order one goes through them ----
@@ -1547,19 +1645,144 @@ async def complete_step(
             earlier).
     """
     _require_ending(active)
-    if not await _close(tx, active.id, "completed"):
-        raise StaleAttemptError(f"Attempt {active.id} is not running")
-    step_result_id = ledger.step_result_of(active.id)
-    await ledger.record_step_result(
-        tx, step_result_id, active.request, result, active.owner_job_attempt_id
+    await _complete_guarded(tx, {active: result})
+
+
+async def complete_step_attempts(
+    tx: Transaction, results: Mapping[AttemptID, BoundID[Array[Any]]]
+) -> set[AttemptID]:
+    """Complete the step attempts that are still running, with each statement run once for all
+    of them.
+
+    For each attempt that is running, this function does what ``guard_step(..., ending=True)``
+    and :func:`complete_step` do for one attempt. An attempt that is unknown, not a step attempt,
+    or not running is left out, and it does not change what happens to the others.
+
+    This function takes rows in the order that the module docstring gives:
+
+    1. The job attempt row of each owner, in id order.
+    2. The attempt rows.
+    3. With more than one attempt, the cache entries of the attempts, in key order.
+
+    Args:
+        results: The result array of each attempt that is about to end. Each result is already
+            stored as an entity.
+
+    Returns:
+        The attempts that this call completed.
+    """
+    ids = [attempt_uuid(attempt_id) for attempt_id in results]
+    if not ids:
+        return set()
+    owners = sorted(
+        {
+            row.owner_job_attempt_id
+            for row in await tx.execute(
+                select(attempts.c.owner_job_attempt_id).where(attempts.c.id.in_(ids)).distinct()
+            )
+        }
     )
+    for owner in owners:
+        await tx.execute(
+            update(job_attempts)
+            .where(job_attempts.c.id == owner)
+            .values(state=job_attempts.c.state)
+        )
+    rows = await tx.execute(
+        update(attempts)
+        .where(attempts.c.id.in_(ids), attempts.c.state == "running", attempts.c.kind == "step")
+        .values(state="running")
+        .returning(
+            attempts.c.id,
+            attempts.c.cache_key,
+            attempts.c.request_cid,
+            attempts.c.owner_job_attempt_id,
+        )
+    )
+    guarded = {
+        ActiveStepAttempt(
+            id=AttemptID(str(row.id)),
+            cache_key=row.cache_key,
+            request=EntityID(cid=bytes(row.request_cid)),
+            owner_job_attempt_id=JobAttemptID(row.owner_job_attempt_id),
+            ending=True,
+        ): results[AttemptID(str(row.id))]
+        for row in rows
+    }
+    await _complete_guarded(tx, guarded)
+    return {active.id for active in guarded}
+
+
+async def _complete_guarded(
+    tx: Transaction, guarded: Mapping[ActiveStepAttempt, BoundID[Array[Any]]]
+) -> None:
+    """Close guarded step attempts as completed, record their step results, and move their cache
+    entries. This is the one implementation of :func:`complete_step` and
+    :func:`complete_step_attempts`.
+
+    Args:
+        guarded: The result array of each attempt. The caller's guard took the owner's job
+            attempt row and the attempt's row in this transaction.
+
+    Raises:
+        StaleAttemptError: If one of the attempts is not running. Nothing is written for any of
+            them.
+    """
+    if not guarded:
+        return
+    ids = [attempt_uuid(active.id) for active in guarded]
+    # PERF: each statement here runs once for a group of step attempts. With one completion for
+    # each attempt, a step call makes 6 statements and takes the job attempt's row by itself.
+    # ``test_a_group_of_attempts_completes_in_a_fixed_number_of_statements`` counts the statements.
+    closed = (
+        await tx.execute(
+            update(attempts)
+            .where(
+                attempts.c.id.in_(ids),
+                attempts.c.state == "running",
+                # Joined for the owner's job, which locks nothing.
+                job_attempts.c.id == attempts.c.owner_job_attempt_id,
+            )
+            .values(state="completed", error=None, reason=None, finished_at=func.now())
+            .returning(attempts.c.id, attempts.c.cache_key, job_attempts.c.job_id)
+        )
+    ).all()
+    if len(closed) != len(ids):
+        running = {AttemptID(str(row.id)) for row in closed}
+        stale = sorted(active.id for active in guarded if active.id not in running)
+        raise StaleAttemptError(f"Attempts {stale} are not running")
+    for row in closed:
+        tx.wake(step_topic(row.cache_key))
+    for job_id in {row.job_id for row in closed}:
+        tx.wake(job_topic(JobID(job_id)))
+    await ledger.record_step_results(
+        tx,
+        [
+            (ledger.step_result_of(active.id), active.request, result, active.owner_job_attempt_id)
+            for active, result in guarded.items()
+        ],
+    )
+    # PERF: both statements below find the cache entries by cache key, the primary key of
+    # ``step_cache``. The table has no index on ``attempt_id``. With the condition on
+    # ``attempt_id`` alone, each statement reads every cache entry of the project while the
+    # transaction holds the job attempt's row, so a completion gets slower as the project's
+    # history grows. ``test_a_completion_finds_its_cache_entries_by_cache_key`` fails if the
+    # condition on the cache key goes.
+    cache_keys = [row.cache_key for row in closed]
+    if len(ids) > 1:
+        await tx.execute(
+            select(step_cache.c.cache_key)
+            .where(step_cache.c.cache_key.in_(cache_keys), step_cache.c.attempt_id.in_(ids))
+            .order_by(step_cache.c.cache_key)
+            .with_for_update()
+        )
+    # Move each entry from its attempt to the attempt's step result, if the attempt is still the
+    # entry's current. A step result has the id of the attempt that produced it
+    # (``ledger.step_result_of``), so the new value is the old ``attempt_id``.
     await tx.execute(
         update(step_cache)
-        .where(
-            step_cache.c.cache_key == active.cache_key,
-            step_cache.c.attempt_id == attempt_uuid(active.id),
-        )
-        .values(attempt_id=None, step_result_id=step_result_id, updated_at=func.now())
+        .where(step_cache.c.cache_key.in_(cache_keys), step_cache.c.attempt_id.in_(ids))
+        .values(attempt_id=None, step_result_id=step_cache.c.attempt_id, updated_at=func.now())
     )
 
 

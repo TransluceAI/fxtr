@@ -18,17 +18,13 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
-from functools import partial
 from typing import Any, Protocol
 
 import anyio
 import pytest
-from remote_testing import run_worker_over_wire
 
 from fxtr.core.entities import BoundID, FxtrEntityStorage
 from fxtr.entity_defns.array import Array, ArrayType, Key
-from fxtr.experiment.registry import FunctionRegistry
-from fxtr.runner.experimental.multiplexed import MultiplexedHost
 from fxtr.runner.steps import StepRequest
 
 TEST_DATABASE_URL_ENV_VAR = "FXTR_TEST_DATABASE_URL"
@@ -114,24 +110,20 @@ def _short(function_name: str) -> str:
 
 
 @asynccontextmanager
-async def postgres_backend(
-    *, remote: bool = False, max_concurrency: int = 32
-) -> AsyncIterator[Executor]:
+async def postgres_backend(*, max_concurrency: int = 32) -> AsyncIterator[Executor]:
     """An executor running each job on its own throwaway schema of the server named by
     ``FXTR_TEST_DATABASE_URL``, the way a launcher does: through a ``LocalProjectClient`` (over a
     fake environment, so no checkout is pinned) whose ``submit`` runs the job in this process. The
     schemas stay available until the context exits, so the execution's storage can be read
-    after the call. With ``remote=True``, a ``JobRunner`` dispatches attempts through a
-    multiplexed host and wire worker. Skips when no test database is configured."""
+    after the call. Skips when no test database is configured."""
     url = os.environ.get(TEST_DATABASE_URL_ENV_VAR)
     if url is None:
         pytest.skip(f"{TEST_DATABASE_URL_ENV_VAR} is not set")
     pytest.importorskip("sqlalchemy")
-    from postgres_testing import a_client, a_code_version
+    from postgres_testing import a_client
 
-    from fxtr.runner.postgres import execution
     from fxtr.runner.postgres.database import Database
-    from fxtr.runner.postgres.runner import JobRunner, RunLimits, RunnerSettings
+    from fxtr.runner.postgres.runner import RunLimits, RunnerSettings
 
     settings = RunnerSettings(heartbeat_interval=0.5, reconcile_interval=1.0, poll_interval=0.05)
 
@@ -159,31 +151,7 @@ async def postgres_backend(
                 limits=RunLimits(steps=max_concurrency),
             ) as client:
                 with anyio.fail_after(8):
-                    if remote:
-                        job = await client.jobs.create(root, dict(inputs))
-                        code_version = await a_code_version(database)
-                        async with database.transaction() as tx:
-                            attempt = await execution.resume(
-                                tx, job, owner="reference-worker", code_version=code_version
-                            )
-                        assert isinstance(attempt, execution.JobAttemptRecord)
-                        host = MultiplexedHost()
-                        runner = JobRunner(
-                            database,
-                            attempt,
-                            execute=host.execute,
-                            settings=settings,
-                            limits=RunLimits(steps=max_concurrency),
-                        )
-                        async with anyio.create_task_group() as tg:
-                            tg.start_soon(
-                                run_worker_over_wire, host, FunctionRegistry([root, *functions])
-                            )
-                            await runner.run()
-                            await host.drain()
-                        status = await (await client.job(job)).status()
-                    else:
-                        status = await client.run(root, dict(inputs))
+                    status = await client.run(root, dict(inputs))
                 if status.state != "succeeded":
                     raise JobDidNotSucceed(
                         f"job {status.job_id} stopped: invocations {status.errors},"
@@ -247,7 +215,6 @@ async def execution_from_job(client: Any, job: Any) -> Execution:
 
 
 BACKENDS: dict[str, Callable[[], AbstractAsyncContextManager[Executor]]] = {
-    "remote_postgres": partial(postgres_backend, remote=True),
     "postgres": postgres_backend,
 }
 """The backends every reference example runs on, by name. A backend that cannot run in the

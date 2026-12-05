@@ -5,11 +5,22 @@
  * and no `allow-same-origin`, on a domain of its own, so the frame's origin is opaque: it has no
  * cookies or storage and cannot reach the hub's pages. Its URL carries `?hosted`, and nothing
  * secret. The frame posts `{type: 'fxtr-viewer-ready'}` to its parent; the parent checks the
- * message came from that frame's window and answers `{type: 'fxtr-viewer-config', config}`. The
+ * message came from that frame's window and answers
+ * `{type: 'fxtr-viewer-config', config, theme}`. The
  * frame accepts configuration only from its own parent and renewals only for the same job,
  * so a page that frames the viewer elsewhere cannot hand it a configuration through another
- * window. The token in the configuration reads only that one job; the frame keeps it in
- * memory and never in its URL or storage.
+ * window. The token in the configuration reads the job's project (every job of a project is
+ * read by whoever may read the project); the frame keeps it in memory and never in its URL or
+ * storage.
+ *
+ * The frame shows its one job (`ViewerConfig.framedJob`): its token is issued for that job and
+ * its renderers are that job's. To show another job of the project, as the job picker does,
+ * the frame posts an `open-job` action with the job and the viewer's URL fragment for it, and
+ * the parent opens that job's page, whose frame starts at the fragment.
+ *
+ * The frame has no storage, so the parent keeps the reader's theme: the frame posts a `theme`
+ * action when the reader picks one, and the parent sends the kept theme with every configuration.
+ * The frame applies it before it first renders, so a job opens in the reader's theme.
  *
  * A configuration is also refused unless its API and its renderer bundle are on the viewer's own
  * origin (the origin of the document's URL; the sandbox makes `location.origin` the string
@@ -28,9 +39,23 @@
  */
 
 import type { ViewerConfig } from './config'
-import { ACTION_MESSAGE, CONFIG_MESSAGE, READY_MESSAGE, SHOWN_MESSAGE, type HostedConfig } from 'fxtr-view-shell-util/hosted'
+import {
+  ACTION_MESSAGE,
+  CONFIG_MESSAGE,
+  READY_MESSAGE,
+  SHOWN_MESSAGE,
+  type HostedConfig,
+  type ViewerAction,
+  type ViewerTheme,
+} from 'fxtr-view-shell-util/hosted'
 
-export { ACTION_MESSAGE, CONFIG_MESSAGE, READY_MESSAGE, SHOWN_MESSAGE, type HostedConfig }
+export { ACTION_MESSAGE, CONFIG_MESSAGE, READY_MESSAGE, SHOWN_MESSAGE, type HostedConfig, type ViewerAction, type ViewerTheme }
+
+/** What the parent's first answer gives the frame: its configuration and the reader's theme. */
+export interface HostedStart {
+  readonly config: HostedConfig
+  readonly theme: ViewerTheme
+}
 
 /** Whether this page is a viewer framed by a hub (its URL has `?hosted`). */
 export function isHosted(location: Location = window.location): boolean {
@@ -43,7 +68,7 @@ export function isHosted(location: Location = window.location): boolean {
 export function receiveHostedConfig(
   self: Window = window,
   { timeoutMs = 15_000, onRenewal = () => {} }: { timeoutMs?: number; onRenewal?: (config: HostedConfig) => void } = {},
-): Promise<HostedConfig> {
+): Promise<HostedStart> {
   return new Promise((resolve, reject) => {
     let accepted: HostedConfig | null = null
     const timer = self.setTimeout(() => {
@@ -60,13 +85,21 @@ export function receiveHostedConfig(
       }
       accepted = data.config
       self.clearTimeout(timer)
-      resolve(data.config)
+      resolve({ config: data.config, theme: themeOf(data) })
     }
     self.addEventListener('message', onMessage)
     // The parent's origin is the hub's; the frame cannot name it in advance, and the message
     // carries nothing secret.
     self.parent.postMessage({ type: READY_MESSAGE }, '*')
   })
+}
+
+/** The theme a configuration message carries. A message without a known theme follows the
+ *  system's preference rather than being refused: the theme does not decide what the frame may
+ *  read. */
+function themeOf(message: object): ViewerTheme {
+  const { theme } = message as { theme?: unknown }
+  return theme === 'light' || theme === 'dark' ? theme : 'system'
 }
 
 function isConfigMessage(data: unknown): data is { type: string; config: HostedConfig } {
@@ -109,12 +142,19 @@ export function hostedHeaders(config: Pick<HostedConfig, 'token'>): Readonly<Rec
 /** Translate the embedding protocol into the same configuration a standalone viewer uses. */
 export function hostedViewerConfig(config: HostedConfig, parent: Pick<Window, 'postMessage'> = window.parent): ViewerConfig {
   const base = config.apiBase.replace(/\/$/, '')
+  const act = (action: ViewerAction) => parent.postMessage({ type: ACTION_MESSAGE, ...action }, '*')
   const notice = config.bundle === null
-    ? 'Shown with the default renderers: this job has no renderers of its own, or you chose not to load them.'
+    ? {
+        text: 'renderers: default',
+        detail: 'Shown with the default renderers: this job has no renderers of its own, or you chose not to load them.',
+      }
     : config.bundleNote === 'different-commit'
-      ? 'Shown with renderers built at a different commit from the one this job ran at.'
+      ? {
+          text: 'renderers: other commit',
+          detail: 'Shown with renderers built at a different commit from the one this job ran at.',
+        }
       : config.bundleNote === 'unknown-commit'
-        ? 'Shown with renderers whose build commit is unknown.'
+        ? { text: 'renderers: unknown commit', detail: 'Shown with renderers whose build commit is unknown.' }
         : null
   return {
     graphqlUrl: `${base}/graphql/`,
@@ -125,14 +165,16 @@ export function hostedViewerConfig(config: HostedConfig, parent: Pick<Window, 'p
     experimentReadmeUrl: null,
     eventsUrl: null,
     previewsBase: null,
-    jobCommitsUrl: null,
+    jobCommitsUrl: `${base}/job_commits`,
     starredUrl: null,
     headers: hostedHeaders(config),
     notice,
     detailsAction: {
-      label: 'Job details and sharing',
-      run: () => parent.postMessage({ type: ACTION_MESSAGE, action: 'details' }, '*'),
+      label: 'job details and sharing',
+      run: () => act({ action: 'details' }),
     },
+    framedJob: { id: config.jobId, open: (jobId, fragment) => act({ action: 'open-job', jobId, fragment }) },
     onShown: () => parent.postMessage({ type: SHOWN_MESSAGE }, '*'),
+    keepTheme: (theme) => act({ action: 'theme', theme }),
   }
 }

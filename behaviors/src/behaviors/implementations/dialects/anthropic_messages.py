@@ -70,6 +70,7 @@ from behaviors.implementations.dialects._common import (
     ToolNames,
     apply_declared_defaults,
     apply_dialect_extras,
+    claim_stream_field,
     failure_message,
     flattened_description,
     has_header,
@@ -81,8 +82,10 @@ from behaviors.implementations.dialects._common import (
     without_reasoning,
 )
 from behaviors.implementations.dialects._reasoning_envelope import (
+    ReasoningTextKind,
     envelope_text,
     read_text_slot,
+    split_for_one_text_field,
 )
 from behaviors.implementations.dialects.adaptation import (
     AdaptedRequestBuilder,
@@ -129,7 +132,6 @@ from behaviors.types.content import (
     ContentReasoning,
     ContentText,
     ContentToolUse,
-    ReasoningForm,
 )
 from behaviors.types.dialect import Dialect, EncodedRequest, Headers
 from behaviors.types.failure import FailureCategory, ModelCallFailure
@@ -166,9 +168,10 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -483,14 +486,17 @@ def _system_parts(system: Any, losses: LossLog) -> tuple[ContentText, ...]:
 
 
 def _echoed_thinking(block: dict[str, Any]) -> ContentReasoning:
-    """A `thinking` block a harness echoed back: its signature is the provider's own, or an
-    envelope carrying another form or state (see `_reasoning_envelope`)."""
+    """A `thinking` block a harness echoed back. Its signature is the provider's own, and the
+    text is then a summary. Or its signature is an envelope, which says what the text is and
+    carries the block's state and other text (see `_reasoning_envelope`)."""
     text = str(block.get("thinking", ""))
     signature = block.get("signature")
     if not isinstance(signature, str) or not signature:
-        return ContentReasoning(text=text, form="summary", reasoning_state=None)
+        return ContentReasoning(reasoning=None, summary=text or None)
     echoed = read_text_slot(signature, AnthropicSignature)
-    return ContentReasoning(text=text, form=echoed.form or "summary", reasoning_state=echoed.state)
+    if echoed.field_text_kind is None:
+        return ContentReasoning(reasoning=None, summary=text or None, reasoning_state=echoed.state)
+    return echoed.to_block(text)
 
 
 def _convert_assistant(content: Any, losses: LossLog) -> AssistantMessage:
@@ -518,8 +524,9 @@ def _convert_assistant(content: Any, losses: LossLog) -> AssistantMessage:
         elif block_type == "redacted_thinking":
             blocks.append(
                 ContentReasoning(
-                    text="",
-                    form="redacted",
+                    reasoning=None,
+                    summary=None,
+                    redacted=True,
                     reasoning_state=DynamicData.from_tagged(
                         AnthropicRedactedThinking(str(block.get("data", "")))
                     ),
@@ -840,24 +847,38 @@ def _new_message_id() -> str:
 _OpenKind = Literal["text", "tool_use", "thinking"]
 
 
-def _harness_signature(form: ReasoningForm, state: DynamicData | None) -> str:
+def _harness_signature(
+    field_text_kind: ReasoningTextKind,
+    state: DynamicData | None,
+    *,
+    enveloped_text: str | None,
+    redacted: bool,
+) -> str:
     """The signature of a `thinking` block sent to a harness: the provider's own signature when
     the state is one, so the harness can resume directly against Anthropic, and otherwise an
-    envelope with the block's form and state, which the harness echoes back like any
-    signature."""
+    envelope, which the harness echoes back like any signature. The envelope says which of the
+    block's texts the `thinking` field shows, and holds the block's state and other text."""
     signature = own_reasoning_state(state, AnthropicSignature)
-    return signature.signature if signature is not None else envelope_text(form, state)
+    if signature is not None:
+        return signature.signature
+    return envelope_text(field_text_kind, state, enveloped_text=enveloped_text, redacted=redacted)
 
 
-def _harness_reasoning_block(
-    text: str, form: ReasoningForm, state: DynamicData | None
-) -> dict[str, object]:
+def _harness_reasoning_block(block: ContentReasoning) -> dict[str, object]:
     """A reasoning block as a harness receives it: `redacted_thinking` for Anthropic's own
-    redacted reasoning, a `thinking` block for everything else."""
-    redacted = own_reasoning_state(state, AnthropicRedactedThinking)
+    redacted reasoning, a `thinking` block for everything else. A `thinking` block has one text
+    field, which shows one of the block's texts (`split_for_one_text_field`)."""
+    redacted = own_reasoning_state(block.reasoning_state, AnthropicRedactedThinking)
     if redacted is not None:
         return {"type": "redacted_thinking", "data": redacted.data}
-    return {"type": "thinking", "thinking": text, "signature": _harness_signature(form, state)}
+    field_text_kind, text, enveloped_text = split_for_one_text_field(block)
+    signature = _harness_signature(
+        field_text_kind,
+        block.reasoning_state,
+        enveloped_text=enveloped_text,
+        redacted=block.redacted,
+    )
+    return {"type": "thinking", "thinking": text, "signature": signature}
 
 
 class _StreamState:
@@ -870,9 +891,11 @@ class _StreamState:
 
     A reasoning block opens as a `thinking` block on `StreamReasoningStart`, and its text streams
     as it arrives; its state arrives whole and is written as the block's signature when the block
-    closes (see `_harness_signature`). A reasoning delta with no start before it opens a block of
-    literal reasoning. Redacted reasoning has no text to stream, so its block is written whole once
-    its state arrives.
+    closes (see `_harness_signature`). A reasoning delta with no start before it opens a block.
+    A `thinking` block has one text field. The field streams the kind of text that arrives first,
+    the model's own reasoning or its summary. Text of the other kind is held, and goes in the
+    signature's envelope when the block closes. Redacted reasoning has no text to stream, so its
+    block is written whole once its state arrives.
     """
 
     def __init__(self) -> None:
@@ -880,7 +903,10 @@ class _StreamState:
         self._open_kind: _OpenKind | None = None
         self._next_index = 0
         self._tool_block: dict[int, int] = {}
-        self._reasoning_form: ReasoningForm = "full"
+        # Which text the open `thinking` block streams, once a delta has said, and the held
+        # text of the other kind.
+        self._streamed_kind: ReasoningTextKind | None = None
+        self._held_parts: list[str] = []
         self._reasoning_state: DynamicData | None = None
         self._pending_redacted = False
         self.saw_tool_call = False
@@ -888,23 +914,40 @@ class _StreamState:
     def process(self, event: StreamEvent) -> list[bytes]:
         if isinstance(event, StreamReasoningStart):
             out = self._flush_redacted() + self._close_open()
-            if event.form == "redacted":
+            if event.redacted:
                 self._pending_redacted = True
                 return out
-            return out + self._open_thinking(event.form)
+            return out + self._open_thinking()
         if isinstance(event, StreamReasoningState):
             if self._pending_redacted:
                 self._pending_redacted = False
-                return self._whole_block(_harness_reasoning_block("", "redacted", event.state))
+                return self._whole_block(
+                    _harness_reasoning_block(
+                        ContentReasoning(
+                            reasoning=None,
+                            summary=None,
+                            redacted=True,
+                            reasoning_state=event.state,
+                        )
+                    )
+                )
             out: list[bytes] = []
             if self._open_kind != "thinking" or self._reasoning_state is not None:
-                out += self._close_open() + self._open_thinking("summary")
+                out += self._close_open() + self._open_thinking()
             self._reasoning_state = event.state
             return out
         out = self._flush_redacted()
-        if isinstance(event, StreamReasoningDelta) and event.text:
+        if isinstance(event, StreamReasoningTextDelta | StreamReasoningSummaryDelta) and event.text:
             if self._open_kind != "thinking":
-                out += self._close_open() + self._open_thinking("full")
+                out += self._close_open() + self._open_thinking()
+            kind: ReasoningTextKind = (
+                "reasoning" if isinstance(event, StreamReasoningTextDelta) else "summary"
+            )
+            if self._streamed_kind is None:
+                self._streamed_kind = kind
+            if kind != self._streamed_kind:
+                self._held_parts.append(event.text)
+                return out
             out.append(
                 sse_event(
                     "content_block_delta",
@@ -984,10 +1027,10 @@ class _StreamState:
         self._next_index += 1
         return index
 
-    def _open_thinking(self, form: ReasoningForm) -> list[bytes]:
+    def _open_thinking(self) -> list[bytes]:
         index = self._alloc()
         self._open_index, self._open_kind = index, "thinking"
-        self._reasoning_form, self._reasoning_state = form, None
+        self._streamed_kind, self._held_parts, self._reasoning_state = None, [], None
         return [
             sse_event(
                 "content_block_start",
@@ -1036,7 +1079,9 @@ class _StreamState:
         if not self._pending_redacted:
             return []
         self._pending_redacted = False
-        return self._whole_block(_harness_reasoning_block("", "redacted", None))
+        return self._whole_block(
+            _harness_reasoning_block(ContentReasoning(reasoning=None, summary=None, redacted=True))
+        )
 
     def _close_open(self) -> list[bytes]:
         if self._open_index is None:
@@ -1045,7 +1090,13 @@ class _StreamState:
         self._open_index, self._open_kind = None, None
         out: list[bytes] = []
         if kind == "thinking":
-            signature = _harness_signature(self._reasoning_form, self._reasoning_state)
+            # A block with no text is what a summary with no text decodes to.
+            signature = _harness_signature(
+                self._streamed_kind or "summary",
+                self._reasoning_state,
+                enveloped_text="".join(self._held_parts) or None,
+                redacted=False,
+            )
             self._reasoning_state = None
             out.append(
                 sse_event(
@@ -1144,9 +1195,7 @@ def response_to_anthropic_message(model: str, response: ModelResponse) -> dict[s
                 if block.text:
                     content.append({"type": "text", "text": block.text})
             elif isinstance(block, ContentReasoning):
-                content.append(
-                    _harness_reasoning_block(block.text, block.form, block.reasoning_state)
-                )
+                content.append(_harness_reasoning_block(block))
             elif isinstance(block, ContentToolUse):
                 saw_tool_call = True
                 content.append(
@@ -1440,7 +1489,11 @@ def _assistant_block_params(
             redacted = own_reasoning_state(block.reasoning_state, AnthropicRedactedThinking)
             if signature is not None:
                 blocks.append(
-                    {"type": "thinking", "thinking": block.text, "signature": signature.signature}
+                    {
+                        "type": "thinking",
+                        "thinking": block.summary or "",
+                        "signature": signature.signature,
+                    }
                 )
             elif redacted is not None:
                 blocks.append({"type": "redacted_thinking", "data": redacted.data})
@@ -1596,7 +1649,12 @@ def adapt_anthropic_request(
     adaptation = AdaptedRequestBuilder(request)
     drop_foreign_extras(adaptation, "anthropic_messages")
     drop_foreign_reasoning(adaptation, accepts)
-    drop_stateless_reasoning(adaptation, "Anthropic signature")
+    drop_stateless_reasoning(
+        adaptation,
+        reasoning_loss="reasoning text block(s) with no Anthropic signature",
+        summary_loss="reasoning summary block(s) with no Anthropic signature",
+        redaction_loss="redacted reasoning block(s) with no Anthropic signature",
+    )
     reasoning = adaptation.request.sampling.reasoning
     if reasoning is not None and reasoning.enabled and reasoning.effort == "minimal":
         replace_reasoning(
@@ -1700,8 +1758,6 @@ def encode_anthropic_request(
         if isinstance(top_k, bool) or not isinstance(top_k, int):
             raise ModelError(f"SamplingParams.extra['top_k'] must be an int, got {top_k!r}")
         body["top_k"] = top_k
-    if streaming:
-        body["stream"] = True
     merge_provider_params(body, extra)
     headers, query = apply_dialect_extras(body, request.extras, "anthropic_messages")
     if sampling.speed is not None and not _carries_beta(headers, _FAST_MODE_BETA):
@@ -1715,6 +1771,7 @@ def encode_anthropic_request(
             # Thinking disabled takes precedence over an explicit summary choice: a retained
             # display goes too (an unspecified choice keeps one the harness sent).
             thinking_body.pop("display", None)
+    claim_stream_field(body, streaming)
     return EncodedRequest(
         path=_ENDPOINT, body=cast("JSONObject", body), query=query, headers=headers
     )
@@ -1805,12 +1862,12 @@ class _MessageAssembler:
             if text:
                 out.append(StreamTextDelta(text=text))
         elif kind == "thinking":
-            out.append(StreamReasoningStart(form="summary"))
+            out.append(StreamReasoningStart())
             thinking = str(raw.get("thinking", ""))
             if thinking:
-                out.append(StreamReasoningDelta(text=thinking))
+                out.append(StreamReasoningSummaryDelta(text=thinking))
         elif kind == "redacted_thinking":
-            out.append(StreamReasoningStart(form="redacted"))
+            out.append(StreamReasoningStart(redacted=True))
             out.append(StreamReasoningState(state=_redacted_state(raw)))
         elif kind == "tool_use":
             ordinal = len(self._tool_ordinals)
@@ -1846,7 +1903,7 @@ class _MessageAssembler:
             elif delta_type == "thinking_delta":
                 thinking = str(delta.get("thinking", ""))
                 state.raw["thinking"] = str(state.raw.get("thinking", "")) + thinking
-                out.append(StreamReasoningDelta(text=thinking))
+                out.append(StreamReasoningSummaryDelta(text=thinking))
             elif delta_type == "signature_delta":
                 # Fragments of one signature; the whole of it is the block's state, emitted when
                 # the block stops.
@@ -1918,12 +1975,14 @@ class _MessageAssembler:
             return ContentText(text=str(raw.get("text", "")))
         if kind == "thinking":
             return ContentReasoning(
-                text=str(raw.get("thinking", "")),
-                form="summary",
+                reasoning=None,
+                summary=str(raw.get("thinking", "")) or None,
                 reasoning_state=_signature_state(raw),
             )
         if kind == "redacted_thinking":
-            return ContentReasoning(text="", form="redacted", reasoning_state=_redacted_state(raw))
+            return ContentReasoning(
+                reasoning=None, summary=None, redacted=True, reasoning_state=_redacted_state(raw)
+            )
         if kind == "tool_use":
             parsed, parse_error = self._tool_input(state)
             return ContentToolUse(

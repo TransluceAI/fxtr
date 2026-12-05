@@ -1,11 +1,11 @@
-import { Box, Component, Import, ReceiptText, SquareFunction, Workflow, type LucideIcon } from 'lucide-react'
+import { Box, Component, CornerDownRight, Import, ReceiptText, SquareFunction, Workflow, type LucideIcon } from 'lucide-react'
 import type { NodeKind } from '../types'
 
 /**
  * The icon of each node kind, the one map every place showing a kind reads. Icons are always
  * monochrome (the muted text colour): colour already means dim kinds and run state. An icon is
- * shown with its kind word, or in a pane's head before the part of its path naming the node, never
- * alone.
+ * shown with its kind word, beside the node's name (a flowchart node, a minimap row), or in a
+ * pane's head before the part of its path naming the node, never alone.
  *
  * A step is one function call; a workflow is steps wired into a graph, a card you can open and go
  * inside; a source is one value the level receives (an `input` or `source_array` node), drawn as
@@ -26,6 +26,11 @@ export const ENTITY_ICON: LucideIcon = Box
  *  on what code, what went in and came out), on the button opening it from a row and in a pane's
  *  head before the step whose invocation it shows. */
 export const INVOCATION_ICON: LucideIcon = ReceiptText
+
+/** The icon of going inside a workflow invocation: showing its level (its steps) in the trace. On
+ *  the button at the left end of a workflow invocation's row in a card's table, and on the button
+ *  in the head of a card of a workflow called once. */
+export const OPEN_LEVEL_ICON: LucideIcon = CornerDownRight
 
 /** The mark of a view of the project's own (a renderer or page its view bundle adds): on a step
  *  card that has one, heading the "from this project" part of a view dropdown, which teaches what

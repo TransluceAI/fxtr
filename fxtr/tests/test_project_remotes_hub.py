@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -83,12 +83,11 @@ pytestmark = pytest.mark.anyio
 class HeldJob:
     """A job as the fake hub holds it: its archive (the record file as last pushed, which the
     fake serves as the hub's export), the hub's record cid (the archive's root; a hub computes
-    it from what it holds, and a test can set it apart), the attachments, and the visibility."""
+    it from what it holds, and a test can set it apart), and the attachments."""
 
     record_cid: str
     archive: bytes
     attachments: str | None
-    visibility: str
 
 
 class FakeHub(HubClient):
@@ -98,6 +97,7 @@ class FakeHub(HubClient):
 
     def __init__(self) -> None:
         self.project = "p"
+        self.visibility = "private"
         self.jobs: dict[str, HeldJob] = {}
         self.tags: dict[str, JobID] = {}
         self.uploads: dict[str, Upload] = {}
@@ -113,12 +113,6 @@ class FakeHub(HubClient):
         self.serve_instead: dict[str, str] = {}
         self.bundles: dict[str, tuple[ViewBundle, str | None]] = {}
         self.attachments: dict[str, tuple[str | None, str]] = {}
-        # Setting a job's visibility raises this when it is set.
-        self.visibility_error: RemoteError | None = None
-
-    @property
-    def visibilities(self) -> dict[str, str]:
-        return {job_id: held.visibility for job_id, held in self.jobs.items()}
 
     async def create_bundle(self, bundle: ViewBundle, commit: str | None = None) -> str:
         bundle_id = str(uuid.uuid4())
@@ -134,11 +128,7 @@ class FakeHub(HubClient):
 
     async def job_state(self, job_id: JobID) -> JobState | None:
         held = self.jobs.get(str(job_id))
-        return (
-            None
-            if held is None
-            else JobState(str(job_id), held.record_cid, held.attachments, held.visibility)
-        )
+        return None if held is None else JobState(str(job_id), held.record_cid, held.attachments)
 
     async def create_upload(self, record_cid: str, size: int, idempotency_key: str) -> Upload:
         if idempotency_key in self.keys:
@@ -162,15 +152,10 @@ class FakeHub(HubClient):
         self.uploads[upload_id] = upload
         return upload
 
-    async def set_job_visibility(self, job_id: JobID, visibility: str) -> None:
-        if self.visibility_error is not None:
-            raise self.visibility_error
-        assert str(job_id) in self.jobs, "a job's visibility is set once the hub holds it"
-        self.jobs[str(job_id)].visibility = visibility
+    async def set_project_visibility(self, visibility: str) -> None:
+        self.visibility = visibility
 
-    async def publish(
-        self, upload_id: str, expected_record_cid: str | None, visibility: str | None = None
-    ) -> Upload:
+    async def publish(self, upload_id: str, expected_record_cid: str | None) -> Upload:
         self.publish_requests.append((upload_id, expected_record_cid))
         data = self.bytes[upload_id]
         with tempfile.TemporaryDirectory() as scratch:
@@ -197,16 +182,8 @@ class FakeHub(HubClient):
                 file.root.cid_str(),
                 data,
                 None if attached is None else attached[1],
-                # A job the hub holds keeps its visibility; a new job gets the one asked for.
-                held.visibility if held is not None else visibility or "shared",
             )
-            upload = Upload(
-                upload_id,
-                "synced",
-                len(data),
-                record_cid=file.root.cid_str(),
-                visibility=self.jobs[job_id].visibility,
-            )
+            upload = Upload(upload_id, "synced", len(data), record_cid=file.root.cid_str())
         self.uploads[upload_id] = upload
         return upload
 
@@ -427,49 +404,45 @@ async def test_a_push_captures_one_snapshot_before_a_resume(database: Database) 
     assert exported == [pushed.version] and len(hub.uploads) == 1
 
 
-async def test_a_push_gives_a_new_job_its_visibility_and_changes_a_published_ones(
-    database: Database,
-) -> None:
-    hub = FakeHub()
-    async with a_client(database, double, doubled) as client:
-        remote = hub_remote(database, hub, FakeEnvironment())
-        job = (await client.run(doubled, {"x": Array.scalar(1, int)})).job_id
-        pushed = await remote.push(client, job, visibility="private")
-        assert pushed.visibility == "private"
-        # The first sync carried it: the job was never shared.
-        assert hub.visibilities == {str(job): "private"}
-        unchanged = await remote.push(client, job)
-        assert unchanged.unchanged and unchanged.visibility == "private"
-        assert hub.visibilities == {str(job): "private"}
-        await remote.push(client, job, visibility="public")
-        assert hub.visibilities == {str(job): "public"}
-        hub.visibility_error = HubRequestError(403, "forbidden", "only the owner")
-        with pytest.raises(
-            RemoteError, match=r"was pushed to team \(.*\), but .* not set to shared"
-        ):
-            await remote.push(client, job, visibility="shared")
-        assert hub.visibilities == {str(job): "public"}
-
-
-def test_the_cli_takes_a_visibility_for_a_push_and_for_a_published_job() -> None:
-    job = str(uuid.uuid4())
-    pushed = cli._parser().parse_args(["push", job, "--visibility", "private"])
-    assert pushed.visibility == "private"
-    assert cli._parser().parse_args(["push", job]).visibility is None
-    changed = cli._parser().parse_args(["hub", "visibility", job, "public"])
-    assert (changed.job, changed.visibility, changed.remote) == (job, "public", None)
+def test_the_cli_takes_a_visibility_for_a_hub_remotes_project() -> None:
+    changed = cli._parser().parse_args(["hub", "visibility", "public", "--remote", "team"])
+    assert (changed.visibility, changed.remote) == ("public", "team")
+    assert cli._parser().parse_args(["hub", "visibility", "private"]).remote is None
     with pytest.raises(SystemExit):
-        cli._parser().parse_args(["hub", "visibility", job, "everyone"])
+        cli._parser().parse_args(["hub", "visibility", "everyone"])
 
 
-async def test_a_hub_remote_changes_a_published_jobs_visibility(database: Database) -> None:
+async def test_the_cli_changes_the_visibility_of_a_hub_remotes_project(
+    database: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The command sends the hub one request. It reads the project's files to find the remote,
+    and does not open the project's database."""
     hub = FakeHub()
-    async with a_client(database, double, doubled) as client:
-        remote = hub_remote(database, hub, FakeEnvironment())
-        job = (await client.run(doubled, {"x": Array.scalar(1, int)})).job_id
-        await remote.push(client, job)
-        await remote.set_visibility(job, "public")
-    assert hub.visibilities == {str(job): "public"}
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "lab"\n\n[tool.fxtr]\n')
+    # No database listens here.
+    monkeypatch.setenv("FXTR_DATABASE_URL", "postgresql://127.0.0.1:9/lab")
+
+    def no_client(
+        project: Path | None,
+        *,
+        verify_environment: bool,
+        workers: int = 1,
+        max_concurrency: int | None = None,
+    ) -> NoReturn:
+        raise AssertionError("fxtr hub visibility opened the project's database")
+
+    def select_remote(project: Project, environment: Environment, name: str | None) -> HubRemote:
+        assert project.root.resolve() == tmp_path.resolve()
+        return hub_remote(database, hub, environment, project)
+
+    monkeypatch.setattr("fxtr.project.remotes.remote_for", select_remote)
+    command = ["hub", "visibility", "public", "--project", str(tmp_path)]
+    assert await cli.main(command, open_client=no_client) == cli.EXIT_OK
+    assert hub.visibility == "public"
+    assert capsys.readouterr().out == "the hub project of remote 'team' is public\n"
 
 
 async def test_a_pulled_job_is_pushed_with_its_execution_record(
@@ -542,10 +515,8 @@ class SlowHub(FakeHub):
         self.waiting: list[str] = ["processing", "processing"]
         self.synced: Upload | None = None
 
-    async def publish(
-        self, upload_id: str, expected_record_cid: str | None, visibility: str | None = None
-    ) -> Upload:
-        self.synced = await super().publish(upload_id, expected_record_cid, visibility)
+    async def publish(self, upload_id: str, expected_record_cid: str | None) -> Upload:
+        self.synced = await super().publish(upload_id, expected_record_cid)
         return dataclasses.replace(self.synced, state="queued")
 
     async def upload(self, upload_id: str) -> Upload:
@@ -703,7 +674,7 @@ async def test_a_push_over_a_record_that_changed_is_refused(database: Database) 
 
         async def state_then_someone_else_pushes(job_id: JobID) -> JobState | None:
             state = await looked(job_id)
-            hub.jobs[str(job_id)] = HeldJob("someone-else", b"", None, "shared")
+            hub.jobs[str(job_id)] = HeldJob("someone-else", b"", None)
             return state
 
         hub.job_state = state_then_someone_else_pushes  # type: ignore[method-assign]
@@ -1058,7 +1029,7 @@ async def test_the_http_client_speaks_the_hubs_routes(
         202,
         {"id": "u1", "state": "queued", "offset": 10, "record_cid": None},
     )
-    assert (await client.publish("u1", "bafy", "private")).state == "queued"
+    assert (await client.publish("u1", "bafy")).state == "queued"
     recorded.answers[("GET", "/v1/uploads/u1")] = (
         200,
         {"id": "u1", "state": "synced", "offset": 10, "job_id": str(job), "record_cid": "bafz"},
@@ -1092,6 +1063,8 @@ async def test_the_http_client_speaks_the_hubs_routes(
     assert await client.download(job, tmp_path / "out.car") == "bafz"
     assert (tmp_path / "out.car").read_bytes() == b"car bytes"
     assert await client.download(other, tmp_path / "none.car") is None  # a 404: no such job
+    recorded.answers[("PUT", "/v1/projects/proj/visibility")] = (204, b"")
+    await client.set_project_visibility("public")
 
     by_route = {
         (method, path): (headers, body) for method, path, headers, body in recorded.requests
@@ -1104,7 +1077,9 @@ async def test_the_http_client_speaks_the_hubs_routes(
     _, body = by_route[("PUT", "/v1/uploads/u1/attachments")]
     assert json.loads(body) == {"bundle_id": "bundle-1", "identity": "bundle-version"}
     _, body = by_route[("POST", "/v1/uploads/u1/publish")]
-    assert json.loads(body) == {"expected_record_cid": "bafy", "visibility": "private"}
+    assert json.loads(body) == {"expected_record_cid": "bafy"}
+    _, body = by_route[("PUT", "/v1/projects/proj/visibility")]
+    assert json.loads(body) == {"visibility": "public"}
     _, body = by_route[("PUT", "/v1/projects/proj/tags/a%2Fb")]
     assert json.loads(body) == {"job_id": str(other), "expected": str(job)}
 
@@ -1694,7 +1669,11 @@ async def test_cli_push_and_pull_accept_the_same_job_reference(
 
     @contextlib.asynccontextmanager
     async def opener(
-        project: Path | None, *, verify_environment: bool
+        project: Path | None,
+        *,
+        verify_environment: bool,
+        workers: int = 1,
+        max_concurrency: int | None = None,
     ) -> AsyncIterator[ProjectClient]:
         async with a_client(destination, double, doubled, environment=checkout) as client:
             yield client
@@ -1706,7 +1685,7 @@ async def test_cli_push_and_pull_accept_the_same_job_reference(
     ref = f"{prefix}{job}"
     assert await cli.main(["push", ref], open_client=opener) == cli.EXIT_OK
     output = capsys.readouterr().out
-    assert f"pull {job}" in output and "visibility: shared" in output
+    assert f"pull {job}" in output
     assert f"view it at: http://hub.test/projects/p/jobs/{job}\n" in output
     destination = elsewhere
     assert await cli.main(["pull", ref], open_client=opener) == cli.EXIT_OK
@@ -1910,3 +1889,53 @@ async def test_browser_login_refuses_a_connection_page_on_another_origin(
     monkeypatch.setattr(hub_login, "HttpHubClient", LoginClient)
     with pytest.raises(RemoteError, match="another origin"):
         await hub_login.browser_login("http://localhost:8090", open_browser=False)
+
+
+async def test_cli_creates_a_private_https_project_with_a_token_from_stdin(
+    server: tuple[str, Recorded],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    from fxtr.project import cli
+
+    url, recorded = server
+    project = str(uuid.uuid4())
+    recorded.answers[("POST", "/v1/projects")] = (201, {"id": project})
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "lab"\nversion = "1.0"\n[tool.fxtr]\n'
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    repository = "https://gitlab.com/team/lab.git"
+    checkout_url = repository.replace("https://", "https://ci:personal-token@")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "remote", "add", "origin", checkout_url], check=True
+    )
+    monkeypatch.setenv(TOKEN_ENV_VAR, "hub-test-token")
+    monkeypatch.setattr("sys.stdin", io.StringIO("reader:read-test-token\n"))
+    result = await cli.main(
+        [
+            "remote",
+            "add",
+            "team",
+            url,
+            "--create",
+            "--local",
+            "--read-token-stdin",
+            "--project",
+            str(tmp_path),
+        ]
+    )
+    assert result == cli.EXIT_OK
+    assert json.loads(recorded.requests[0][3]) == {
+        "name": "lab",
+        "repository_kind": "git",
+        "repository_id": repository,
+        "project_path": ".",
+        "credential": {"username": "reader", "secret": "read-test-token"},
+    }
+    output = capsys.readouterr()
+    displayed = output.out + output.err + (tmp_path / "fxtr.local.toml").read_text()
+    assert "personal-token" not in displayed and "read-test-token" not in displayed

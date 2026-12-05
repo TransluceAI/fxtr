@@ -1,0 +1,33 @@
+/* The auto-advance row at the foot of the rail, lettered like the theme row below it. */
+.row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 6px 5px 10px;
+  border-top: 1px solid var(--line);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+.name { display: inline-flex; align-items: center; gap: 4px; cursor: help; }
+.name:hover, .name:focus-visible { color: var(--fg); }
+.choices { display: flex; gap: 2px; }
+.choices button {
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.choices button:hover { background: var(--hover-strong); color: var(--fg); }
+.choices button[aria-pressed='true'] { background: var(--hover-strong); color: var(--fg); }
+/* The rule, in the hover card beside the rail. */
+.rule { max-width: 280px; font-size: var(--text-sm); line-height: 1.45; color: var(--fg); }
+.rule p { margin: 0; }

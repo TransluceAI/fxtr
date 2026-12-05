@@ -10,7 +10,13 @@ Hover preview cards should disappear when the cursor leaves the trigger even if 
 
 When a user interaction causes a panel to fetch new data, the loading state should not change the size of the panel. It's better to e.g. gray out the stale data while loading (dramatically enough that it isn't mistaken for fresh), rather than remove all the stale data and just show "loading". This avoids having the panel boundaries jump around.
 
+Scroll targets inside a panel take precedence over sliding the detail view's columns sideways.
+
 ## UI text
+Show the running invocation count for active runs of every size, including a run of one.
+Show zero only while work is queued, when it can signal a stall.
+The percentage and running count share one progress-details hover target.
+
 Use American English for UI text (e.g. center, not centre). Sentence case for all user-visible strings: buttons, titles, tooltips, aria-labels and placeholders.
 
 ## General design principles (not hard and fast rules—there are trade-offs)
@@ -36,5 +42,6 @@ Use American English for UI text (e.g. center, not centre). Sentence case for al
 * Use cases for links:
     * Share link with a collaborator
     * A coding agent can write a link to point the user to something
+* Opening a link shows where its panels are in the center: the workflow of the first panel's step, scrolled to the step's card, unless the link says where the center is. So a link to a panel alone is enough to point at a step, and a shared link lands on the card its panel is open on. Clicking links in the page never moves the center.
 * Views cannot save arbitrary state in the URL - only parameters get saved in the URL.
 * Switching jobs makes a new entry in browser history. Opening and closing panels, switching slice picks updates the existing entry in browser history to avoid clutter.

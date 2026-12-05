@@ -726,7 +726,7 @@ async def record_step_request(
         active: The attempt, as the guard returned it in this transaction.
         cache_key: The key.
         request: The request (its cid is the fingerprint).
-        step_name: The request's step, recorded for claim matching.
+        step_name: The request's step. A job's status and the cache selections read it.
 
     Raises:
         CacheAddressReuseError: If the job already requested a different configuration at the key.
@@ -810,14 +810,34 @@ async def record_step_result(
         result: What it produced.
         job_attempt_id: The job attempt whose process ran it.
     """
-    await tx.execute(
-        insert(step_results).values(
-            id=step_result_id,
-            request_cid=request.cid,
-            result_cid=result.entity_id.cid,
-            job_attempt_id=job_attempt_id,
+    await record_step_results(tx, [(step_result_id, request, result, job_attempt_id)])
+
+
+async def record_step_results(
+    tx: Transaction,
+    results: Sequence[tuple[StepResultID, EntityID, BoundID[Array[Any]], JobAttemptID]],
+) -> None:
+    """:func:`record_step_result` for many step results, in one statement per
+    :data:`BATCH_SIZE` of them.
+
+    Args:
+        results: For each step result: its id, the request that was run, what it produced, and
+            the job attempt whose process ran it.
+    """
+    for batch in itertools.batched(results, BATCH_SIZE):
+        await tx.execute(
+            insert(step_results).values(
+                [
+                    {
+                        "id": step_result_id,
+                        "request_cid": request.cid,
+                        "result_cid": result.entity_id.cid,
+                        "job_attempt_id": job_attempt_id,
+                    }
+                    for step_result_id, request, result, job_attempt_id in batch
+                ]
+            )
         )
-    )
 
 
 async def bind_step_result(

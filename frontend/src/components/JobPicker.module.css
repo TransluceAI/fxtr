@@ -340,6 +340,9 @@
 .inputs .input { max-width: 100%; }
 /* The steps preview: small cards, filled by whether the job ran or failed each, and a tooltip. */
 .flow-frame { position: relative; }
+.flow-loading { display: flex; min-height: 72px; align-items: center; justify-content: center; color: var(--fg-dim); }
+.flow-loading svg { animation: flow-loading-spin 0.9s linear infinite; }
+@keyframes flow-loading-spin { to { transform: rotate(360deg); } }
 .flow { display: block; max-width: 100%; height: auto; }
 .flow-edge { fill: none; stroke: var(--fg-dim); stroke-width: 1.25; }
 .flow-edge.is-idle { stroke: var(--line-strong); }
