@@ -77,7 +77,13 @@ def _frame_end(buffer: bytearray) -> tuple[int, int]:
     A CR that is really the first byte of a CRLF split across chunks can be taken as a whole
     line ending here; the LF then left at the start of the next frame is an empty line, which
     `_parse_frame` ignores, so frames still come out right.
+
+    A buffer with no CR can only end a frame at two LFs, so a plain search finds the same end as
+    the pattern, much faster. Providers such as OpenAI send LF line endings only.
     """
+    if b"\r" not in buffer:
+        end = buffer.find(b"\n\n")
+        return (end, 2) if end >= 0 else (-1, 0)
     match = _FRAME_END.search(buffer)
     if match is None:
         return -1, 0
@@ -90,10 +96,15 @@ _LINE_END = re.compile(rb"\r\n|\r|\n")
 def _parse_frame(raw: bytes) -> tuple[str | None, str] | None:
     event: str | None = None
     data_lines: list[str] = []
-    # Lines end at CR, LF or CRLF on the wire and nowhere else: splitting after decoding would
-    # also break on Unicode line separators (U+2028, U+0085, ...) that are legal inside the data.
-    for raw_line in _LINE_END.split(raw):
-        line = raw_line.decode("utf-8", errors="replace")
+    # Lines end at CR, LF or CRLF on the wire and nowhere else: `str.splitlines` would also
+    # break on Unicode line separators (U+2028, U+0085, ...) that are legal inside the data.
+    # Without a CR, the frame is decoded once and split at LF only, which gives the same lines:
+    # no UTF-8 sequence contains the LF byte.
+    if b"\r" in raw:
+        lines = [part.decode("utf-8", errors="replace") for part in _LINE_END.split(raw)]
+    else:
+        lines = raw.decode("utf-8", errors="replace").split("\n")
+    for line in lines:
         if not line or line.startswith(":"):
             continue
         name, _, value = line.partition(":")

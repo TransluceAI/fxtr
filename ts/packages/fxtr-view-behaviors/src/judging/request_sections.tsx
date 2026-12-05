@@ -7,6 +7,7 @@ import shared from "../behaviors.module.css";
 import styles from "./judging.module.css";
 import type { ReactNode } from "react";
 import { ContentBlock } from "../messages";
+import { Collapsible } from "./collapsible";
 import type { MessageData } from "../types";
 
 /** One section `judge` wrote into a request: an entity, or the output schema, under its name. */
@@ -40,17 +41,19 @@ function lineCount(text: string): number {
 }
 
 /** One section, collapsed: its name (the entity's, or what `judge` filled in) and length, opening
- *  to the text that was sent. */
+ *  to the text that was sent. It is a `Collapsible`, so its view can open or close it together
+ *  with its other parts. */
 function CollapsedSection({ name, content }: { name: string; content: string }) {
   const lines = lineCount(content);
   return (
-    <details className={styles["collapsedSection"]}>
-      <summary>
+    <Collapsible className={styles["collapsedSection"]} summary={(
+      <>
         <span className={styles["placeholder"]}>{name}</span>
         <span className={styles["partLength"]}> · {lines} line{lines === 1 ? "" : "s"}</span>
-      </summary>
+      </>
+    )}>
       <pre className={styles["sent"]}>{content}</pre>
-    </details>
+    </Collapsible>
   );
 }
 
@@ -75,6 +78,12 @@ function plainText(text: string): ReactNode {
   return <CollapsedSection name="text" content={trimmed} />;
 }
 
+/** Whether `MessageWithSections` collapses a part of `text`: a section, the citation
+ *  instructions, or long plain text. */
+export function collapsesAnyPart(text: string): boolean {
+  return text.search(SECTION) !== -1 || text.search(CITATION_INSTRUCTIONS_START) !== -1 || lineCount(text.trim()) > LONG_TEXT_LINES;
+}
+
 /** A message's text, each section `judge` wrote into it collapsed under its name, and other long
  *  text collapsed too. */
 export function MessageWithSections({ text }: { text: string }) {
@@ -92,8 +101,10 @@ export function MessageWithSections({ text }: { text: string }) {
 /** A message of a judgment's conversation, in its role's colours as a transcript's messages are.
  *  Its text has each section collapsed under its name (`MessageWithSections`); its other blocks
  *  (reasoning, say) are drawn as a transcript draws them. `note` follows the role in its heading,
- *  and `problems` (why an answer was invalid) go under the heading. */
-export function ConversationMessage({ message, note, problems = [] }: { message: MessageData; note?: string; problems?: readonly string[] }) {
+ *  and `problems` (why an answer was invalid) go under the heading. A `streaming` message, an
+ *  answer still being written, is drawn whole as a transcript draws it: collapsing its text would
+ *  hide what is being written. */
+export function ConversationMessage({ message, note, problems = [], streaming = false }: { message: MessageData; note?: string; problems?: readonly string[]; streaming?: boolean }) {
   return (
     <article className={shared["message"]} data-role={message.role}>
       <header className={shared["role"]}>
@@ -101,7 +112,7 @@ export function ConversationMessage({ message, note, problems = [] }: { message:
         {note !== undefined && <span className={shared["muted"]}>{note}</span>}
       </header>
       {problems.map((problem, index) => <p className={`${shared["error"]} ${styles["warning"]}`} key={index}>{problem}</p>)}
-      {message.content.map((block, index) => block.type === "text"
+      {message.content.map((block, index) => block.type === "text" && !streaming
         ? <div className={shared["prose"]} key={index}><MessageWithSections text={block.text} /></div>
         : <ContentBlock block={block} key={index} />)}
     </article>

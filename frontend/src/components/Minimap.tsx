@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Waypoints } from 'lucide-react'
 import { dimKind, type DimKind } from '../lib/invocations'
+import { KIND_ICONS, KIND_ICON_STROKE, OPEN_LEVEL_ICON } from '../lib/kindIcons'
 import { NOTHING_LIT, type SpotlightStore } from '../lib/cardSpotlight'
 import { Store, useStoreSelector } from '../lib/store'
 import type { LevelRef, StepDoc } from '../types'
@@ -24,6 +25,10 @@ const DIM_W = 8
 const DIM_GAP = 3
 const NAME_X = 29
 const DOT_R = 3.5
+/** A workflow's row: its kind icon at the row's right end, and the gap its name stops short of it. */
+const ICON_SIZE = 11
+const ICON_INSET = 7
+const ICON_GAP = 4
 
 /** Where a step card sits on the large canvas, relative to the top of the level. */
 export interface CardGeometry {
@@ -69,8 +74,6 @@ interface Props {
   viewport: ViewportStore
   /** Show the level at that breadcrumb, keeping the breadcrumbs below it. */
   onShowLevel: (depth: number) => void
-  /** Show the level at that breadcrumb and drop the breadcrumbs below it. */
-  onClearBelow: (depth: number) => void
   onHover: (id: string | null) => void
   onJump: (id: string) => void
   onOpenFlowchart: () => void
@@ -86,7 +89,8 @@ interface Props {
  * Each row leads with its step's state glyph, so the rows say where a job in progress is busy: a
  * running step as a solid dot, not a ring, on the running hatch; this is the one place done steps
  * show a dot. A step's name and dim pips are faint until it starts, and its name is red once any
- * of its invocations has failed. The focused step
+ * of its invocations has failed. A workflow's row ends in the workflow icon, where its name
+ * stops. The focused step
  * and the steps it reads are drawn with their edges, and while a row is hovered every other glyph
  * fades. Hovering a chip lights the row of the step it names.
  */
@@ -102,7 +106,6 @@ export function Minimap({
   geometry,
   viewport,
   onShowLevel,
-  onClearBelow,
   onHover,
   onJump,
   onOpenFlowchart,
@@ -110,6 +113,7 @@ export function Minimap({
 }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
+  const nameClipId = `minimap-names-${useId().replace(/:/g, '')}`
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current
@@ -138,7 +142,6 @@ export function Minimap({
         trail={trail}
         depth={depth}
         onShowLevel={onShowLevel}
-        onClearBelow={onClearBelow}
       />
       <div className={styles.headingRow}>
         <h2 className={styles.heading}>trace</h2>
@@ -146,13 +149,19 @@ export function Minimap({
       </div>
       <div className={styles.canvas} ref={canvasRef}>
         <svg width={size.width} height={contentHeight}>
+          <defs>
+            {/* A workflow's name stops short of the icon at its row's end. */}
+            <clipPath id={nameClipId}>
+              <rect width={Math.max(0, size.width - ICON_INSET - ICON_SIZE - ICON_GAP)} height={contentHeight} />
+            </clipPath>
+          </defs>
           {level.map((step, index) => {
             const rowY = PAD_Y + index * ROW_H
             return (
               <g key={`card-${step.id}`}>
                 <RowRect stepId={step.id} y={rowY} width={size.width} spotlight={spotlight}
                   running={step.progress.glyph.shape === 'running'} />
-                <StepLabel step={step} y={rowY} />
+                <StepLabel step={step} y={rowY} width={size.width} nameClipId={nameClipId} />
               </g>
             )
           })}
@@ -202,21 +211,29 @@ export function Minimap({
   )
 }
 
-/** A row's step name and dim pips, faint before any of its invocations has started. */
-function StepLabel({ step, y }: { step: StepDoc; y: number }) {
+/** A row's step name and dim pips, and a step's or a workflow's kind icon at the row's right end
+ *  (its name clipped by `nameClipId` short of it), faint before any of its invocations has started.
+ *  A source's row has no icon. */
+function StepLabel({ step, y, width, nameClipId }: { step: StepDoc; y: number; width: number; nameClipId: string }) {
   const { counts } = step.progress
   const started = counts === null || counts.queued < counts.total
+  const iconed = step.kind !== 'source'
+  const Icon = KIND_ICONS[step.kind]
   return (
     <g className={cx(!started && styles.notStarted)}>
-      <Label step={step} y={y} />
+      <Label step={step} y={y} clipPath={iconed ? `url(#${nameClipId})` : undefined} />
+      {iconed && (
+        <Icon x={width - ICON_INSET - ICON_SIZE} y={y + (ROW_H - ICON_SIZE) / 2} width={ICON_SIZE} height={ICON_SIZE}
+          strokeWidth={KIND_ICON_STROKE} className={styles.kindIcon} aria-hidden />
+      )}
     </g>
   )
 }
 
-function Label({ step, y }: { step: StepDoc; y: number }) {
+function Label({ step, y, clipPath }: { step: StepDoc; y: number; clipPath?: string }) {
   return (
     <>
-      <text x={NAME_X} y={y + NAME_DY} className={cx(styles.name, step.progress.glyph.failed && styles.isFailed)}>{step.name}</text>
+      <text x={NAME_X} y={y + NAME_DY} clipPath={clipPath} className={cx(styles.name, step.progress.glyph.failed && styles.isFailed)}>{step.name}</text>
       {step.dims.map((dim, index) => (
         <line
           key={dim}
@@ -236,19 +253,21 @@ export function WorkflowBreadcrumbs({
   trail,
   depth,
   onShowLevel,
-  onClearBelow,
-}: Pick<Props, 'rootLabel' | 'trail' | 'depth' | 'onShowLevel' | 'onClearBelow'>) {
+}: Pick<Props, 'rootLabel' | 'trail' | 'depth' | 'onShowLevel'>) {
   return (
     <nav className={styles.breadcrumbs} aria-label="Workflow path">
       {[{ pathname: rootLabel, label: rootLabel }, ...trail].map((ref, index) => (
         <button
           key={ref.pathname}
-          className={cx(index === depth && styles.isActive)}
+          className={cx(index === depth && styles.isActive, index > depth && styles.isBelow)}
           aria-current={index === depth ? 'location' : undefined}
           onClick={() => onShowLevel(index)}
-          onDoubleClick={() => onClearBelow(index)}
-          title={index < trail.length ? `${ref.pathname}\ndouble-click to close the levels below` : ref.pathname}
+          title={ref.pathname}
+          // The root has no arrow. Each level inside it starts with the arrow of going inside a
+          // workflow, indented a step further than the level it is inside.
+          style={{ '--crumb-indent': Math.max(0, index - 1) } as React.CSSProperties}
         >
+          {index > 0 && <OPEN_LEVEL_ICON size={11} strokeWidth={KIND_ICON_STROKE} className={styles.crumbIcon} aria-hidden />}
           <span>{ref.label}</span>
         </button>
       ))}

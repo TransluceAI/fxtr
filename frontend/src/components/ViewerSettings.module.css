@@ -1,37 +1,28 @@
-.trigger {
-  position: fixed;
-  bottom: 8px;
-  left: 8px;
-  z-index: 50;
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--fg-dim);
-  cursor: pointer;
-}
-.trigger:hover { background: var(--hover); color: var(--fg); }
-.menu { width: 280px; max-width: calc(100vw - 24px); z-index: 60; }
-.heading { margin: 6px 10px 12px; font-size: var(--text-sm); font-weight: 600; }
-.details {
-  display: block;
-  width: 100%;
-  padding: 10px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
-}
-.details:hover { background: var(--hover); }
+/* The foot of the rail. In a rail holding only the job picker, it still sits at the bottom. */
+.foot { flex: none; margin-top: auto; }
+/* One short line, like the rail's other notes on renderers (ViewsNotice); the full explanation
+   shows on hover. */
 .notice {
-  padding: 6px 18px;
-  border-bottom: 1px solid var(--line-strong);
-  background: var(--bg);
+  margin: 0;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
   color: var(--fg-dim);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
+  cursor: help;
 }
+/* Lettered like the experiment link near the top of the rail. */
+.details {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px;
+  border: none;
+  border-top: 1px solid var(--line);
+  background: none;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.details:hover { background: var(--hover); color: var(--fg); }

@@ -1,6 +1,6 @@
 """Context policy implementations."""
 
-from behaviors.implementations.context_policies._shared import SimulatedUserText
+from behaviors.implementations.context_policies._shared import SimulatedUserText, tool_uses_in
 from behaviors.implementations.context_policies.generator import (
     ContextPolicyGenerator,
     GeneratorContextPolicy,
@@ -32,4 +32,5 @@ __all__ = [
     "serializable_context_policy_from_tool_policy",
     "serializable_context_policy_from_user_and_tools",
     "serializable_context_policy_from_user_simulator",
+    "tool_uses_in",
 ]

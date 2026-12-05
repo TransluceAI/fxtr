@@ -188,15 +188,16 @@ def _all_messages() -> tuple[SystemMessage, UserMessage, AssistantMessage, ToolM
         AssistantMessage(
             texts
             + (
-                ContentReasoning("thinking", "full"),
+                ContentReasoning(reasoning="thinking", summary=None),
                 ContentReasoning(
-                    text="summary",
-                    form="summary",
+                    reasoning=None,
+                    summary="summary",
                     reasoning_state=DynamicData.from_tagged(AnthropicSignature("signature")),
                 ),
                 ContentReasoning(
-                    text="",
-                    form="redacted",
+                    reasoning=None,
+                    summary=None,
+                    redacted=True,
                     reasoning_state=DynamicData.from_tagged(AnthropicRedactedThinking("encrypted")),
                 ),
                 ContentToolUse("call", "measure", {"scores": [1, 1.0, True, None]}, None),

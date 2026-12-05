@@ -11,7 +11,7 @@ from typing import Annotated, Any, cast
 
 import anyio
 import pytest
-from reference_backends import Executor, JobDidNotSucceed, postgres_backend
+from reference_backends import Executor
 
 import fxtr
 from fxtr.core import codec
@@ -1178,7 +1178,7 @@ def test_an_object_that_prints_like_an_operator_is_not_one() -> None:
     assert Arithmetic(SCORE, "add", SCORE).operator == "add"
 
 
-# ---- a workflow's queries run in the Postgres runner, not on a remote worker ----
+# ---- a workflow's queries run in the Postgres runner ----
 
 RUNS_TYPE = ArrayType.of(("[run: int]", struct_of(model=str, score=float)))
 COUNTED_TYPE = ArrayType.of(("[model: str]", struct_of(n=int)))
@@ -1206,12 +1206,6 @@ async def test_a_workflow_queries_its_handles_without_running_a_step(execute: Ex
 
     assert record.result == Array.from_items([(("a",), {"n": 1}), (("b",), {"n": 1})], COUNTED_TYPE)
     assert record.steps == {}
-
-
-async def test_a_workflow_query_on_a_remote_worker_fails_the_job_by_name() -> None:
-    async with postgres_backend(remote=True) as execute_remotely:
-        with pytest.raises(JobDidNotSucceed, match="QueryNotSupportedError"):
-            await execute_remotely(counted_by_model, inputs={"rows": model_runs()})
 
 
 def test_a_step_parameter_annotated_as_a_handle_is_refused_when_the_step_is_defined() -> None:

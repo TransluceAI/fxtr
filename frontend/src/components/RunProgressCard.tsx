@@ -1,6 +1,6 @@
 import { useFinishLog } from '../api/finishes'
 import { useNow } from '../lib/clock'
-import { finishRate, timeLeft, type Counts } from '../lib/progress'
+import { finishRate, hasLiveInvocations, timeLeft, type Counts } from '../lib/progress'
 import { formatClock, formatEstimate, formatSeconds } from '../lib/time'
 import { cx } from '../lib/cx'
 import type { FailureGroup, RunActivity, RunSource, StepDoc } from '../types'
@@ -29,7 +29,7 @@ function RunProgressBody({ source, counts, activity, failures }: {
 }) {
   const log = useFinishLog(source.jobId, source.pathname, source.nodeId)
   const now = useNow()
-  const live = counts.running + counts.queued > 0
+  const live = hasLiveInvocations(counts)
 
   if (live && counts.total === 1) {
     const started = activity.oldestRunningSince

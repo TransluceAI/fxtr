@@ -5,7 +5,7 @@ import type { StepDoc } from '../types'
 import { cx } from '../lib/cx'
 import { hasPrimaryModifier, isEditableTarget } from '../lib/keyboard'
 import { LINE_HEIGHT, ProgressLineSvg } from './ProgressLine'
-import { DIM_PITCH, DIM_TOP, edgePath, layoutLevel, measureDim, NAME_X, NODE_PAD, type FlowchartLayout, type LayoutNode } from './flowchartLayout'
+import { DIM_PITCH, DIM_TOP, edgePath, layoutLevel, layoutShape, measureDim, NAME_X, NODE_PAD, type FlowchartLayout, type LayoutNode } from './flowchartLayout'
 import { panBy, placeX, rankPlacements, zoomAt, type ParallaxView } from './flowchartParallax'
 import styles from './Flowchart.module.css'
 
@@ -47,8 +47,7 @@ const clampScale = (scale: number) => Math.min(2.5, Math.max(0.22, scale))
 export function Flowchart({ levelKey, level, selectedId, onSelect }: Props) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null)
-  const shape = level.map((step) => `${step.id}:${step.name}:${step.dims.join(',')}:${step.deps.join(',')}`).join('|')
-  // The layout depends only on the graph's shape, which `shape` spells out.
+  const shape = layoutShape(level)
   const layout = useMemo(() => layoutLevel(level), [shape])
   const current = useMemo(() => new Map(level.map((step) => [step.id, step])), [level])
   const fittedFor = useRef<string | null>(null)

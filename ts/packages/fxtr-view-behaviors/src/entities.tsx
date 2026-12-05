@@ -13,8 +13,8 @@ import {
   type PartialEntityInlineProps,
   type PartialEntityPanelProps,
 } from "fxtr-view";
-import { isMessageSelector, selectedLines, selectedTranscript } from "./selector";
-import { Messages, Metadata, MetadataList, rolloutUsageLine } from "./messages";
+import { isMessageSelector, selectedAnchors, selectedLineKind, selectedLines, selectedTranscript } from "./selector";
+import { Messages, Metadata, MetadataList, rolloutUsageLine, type LineKind } from "./messages";
 import {
   AGENT_RUN, CHAT_ROLLOUT, SET_SYSTEM_MESSAGE, TRANSCRIPT, TRANSCRIPT_GROUP,
   type BehaviorData, type ChatRolloutData, type ContentData, type MessageData, type PartialChatRolloutData,
@@ -38,6 +38,13 @@ export function countLabel(count: number, noun: string): string {
 
 function groupCount(group: TranscriptGroupData): number {
   return group.transcripts.length + group.groups.reduce((total, child) => total + groupCount(child), 0);
+}
+
+/** A group's transcripts in the order a judge labels them (`T0`, `T1`, …), as behaviors'
+ *  `agent_run_transcripts` takes them: the group's own, then each nested group's, a group before
+ *  the groups nested in it. `GroupView` numbers them the same way. */
+export function labelledTranscripts(group: TranscriptGroupData): TranscriptData[] {
+  return [...group.transcripts, ...group.groups.flatMap(labelledTranscripts)];
 }
 
 function kindOf(data: BehaviorData): string {
@@ -183,7 +190,7 @@ export function ChatRolloutView({ data, progress, selected = null }: {
 }
 
 /** The status a value still being produced shows in its header until it is finished. */
-function inProgressLabel(live: boolean): string {
+export function inProgressLabel(live: boolean): string {
   return live ? "In progress" : "Stopped before finishing";
 }
 
@@ -212,11 +219,14 @@ function streamingCount(group: TranscriptGroupData): number {
  * `selected` is the index of the message a selector picks (`MessageSelector`), marked, and `lines`
  * the lines it picks there, highlighted.
  */
-function TranscriptView({ data, progress, selected = null, lines = null }: {
+function TranscriptView({ data, progress, selected = null, lines = null, anchors = null, lineKind = "L" }: {
   data: TranscriptData;
   progress?: StreamProgress;
   selected?: number | null;
   lines?: readonly [number, number] | null;
+  anchors?: readonly [string, string] | null;
+  /** The kind of the picked lines (`MessageSelector.line_kind`). */
+  lineKind?: LineKind;
 }) {
   const note = progress ? transcriptNote(data, progress.live) : null;
   return (
@@ -228,7 +238,7 @@ function TranscriptView({ data, progress, selected = null, lines = null }: {
         {data.description && <p className={styles["prose"]}>{data.description}</p>}
         <div className={styles["muted"]}>{countLabel((progress ? finishedMessages(data) : data.messages).length, "message")}</div>
       </header>
-      {data.messages.length ? <Messages messages={data.messages} selected={selected} lines={lines} /> : <p className={styles["muted"]}>No messages recorded.</p>}
+      {data.messages.length ? <Messages messages={data.messages} selected={selected} lines={lines} anchors={anchors} lineKind={lineKind} /> : <p className={styles["muted"]}>No messages recorded.</p>}
       {note && <p className={styles["muted"]}>{note}</p>}
       <Metadata value={data.metadata} />
     </section>
@@ -241,6 +251,9 @@ interface GroupPick {
   readonly transcript: number;
   readonly message: number;
   readonly lines: readonly [number, number] | null;
+  readonly anchors: readonly [string, string] | null;
+  /** The kind of the picked lines (`MessageSelector.line_kind`). */
+  readonly lineKind: LineKind;
 }
 
 /**
@@ -287,6 +300,8 @@ function GroupView({ data, progress, first = 0, pick = null }: {
               data={transcript}
               selected={picked ? pick.message : null}
               lines={picked ? pick.lines : null}
+              anchors={picked ? pick.anchors : null}
+              lineKind={picked ? pick.lineKind : "L"}
               {...(progress && isPartial(transcript) ? { progress } : {})}
             />
           </details>
@@ -317,11 +332,14 @@ export function BehaviorPanel({ id, params }: EntityPanelProps) {
   switch (data.$type) {
     case CHAT_ROLLOUT: return <ChatRolloutView data={data} selected={selected} />;
     case TRANSCRIPT:
-      return <TranscriptView data={data} selected={selected} lines={isMessageSelector(selector) ? selectedLines(selector) : null} />;
+      return <TranscriptView data={data} selected={selected} lines={isMessageSelector(selector) ? selectedLines(selector) : null}
+        anchors={isMessageSelector(selector) ? selectedAnchors(selector) : null}
+        lineKind={isMessageSelector(selector) ? selectedLineKind(selector) : "L"} />;
     case TRANSCRIPT_GROUP: return <GroupView data={data} />;
     case AGENT_RUN:
       return <GroupView data={data} pick={isMessageSelector(selector)
-        ? { transcript: selectedTranscript(selector), message: selector.message, lines: selectedLines(selector) } : null} />;
+        ? { transcript: selectedTranscript(selector), message: selector.message, lines: selectedLines(selector), anchors: selectedAnchors(selector),
+          lineKind: selectedLineKind(selector) } : null} />;
     case SET_SYSTEM_MESSAGE:
       return <section className={styles["panel"]}><span className={styles["kind"]}>SetSystemMessage</span><Messages messages={[data.message]} /></section>;
   }
@@ -358,9 +376,11 @@ function listOf<T>(value: DataValue | undefined): readonly T[] {
 
 /** A content block still being produced, with its missing fields filled for display: text not yet
  *  known is empty, and a tool call's input stays null until it is known (`ContentBlock` says the
- *  arguments are not yet received). */
+ *  arguments are not yet received). A reasoning block is shown as it is: `readReasoning` reads a
+ *  field that is not yet known as absent. */
 function partialBlock(block: ContentData): ContentData {
   if (block.type === "tool_use") return { ...block, input: isDataMap(block.input) ? block.input : null };
+  if (block.type === "reasoning") return block;
   return { ...block, text: typeof block.text === "string" ? block.text : "" };
 }
 
@@ -371,7 +391,7 @@ function copied<T extends DataValue>(original: DataValue | undefined, copy: T): 
 }
 
 /** Messages still being produced: every one with its content so far. */
-function partialMessages(value: DataValue | undefined): readonly MessageData[] {
+export function partialMessages(value: DataValue | undefined): readonly MessageData[] {
   return listOf<MessageData>(value).map((message) =>
     copied(message, { ...message, content: listOf<ContentData>(message.content).map(partialBlock) }));
 }

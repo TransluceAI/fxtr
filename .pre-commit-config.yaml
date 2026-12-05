@@ -1,5 +1,10 @@
 exclude: "^external/"
 
+default_language_version:
+  # Keep the major aligned with .nvmrc. An exact version avoids nodeenv's release-list
+  # parsing, which can fail on prerelease version strings.
+  node: "22.23.5"
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.4.0

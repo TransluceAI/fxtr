@@ -15,6 +15,8 @@ postgres/
 ├── migrations/      the Alembic revisions that build and change those tables in an existing
 │                    database (versions/, one file per revision), env.py, and upgrade
 ├── entities.py      PostgresEntityStorage: the write-behind entity store
+├── shared_inputs_of_mapped_steps.py  SharedInputsOfMappedSteps: the inputs that the calls
+│                    of a mapped step share, kept in memory while the step runs
 ├── json_values.py   schema-directed JSON encoding of values, keys, and array types
 ├── logs.py          attempt_logs: per-attempt free-form ctx.log lines (record_logs, list_logs)
 ├── previews.py      attempt_previews: each step attempt's latest ctx.preview (record_preview,
@@ -125,11 +127,12 @@ rules and publishes the result; none holds authoritative state.
 - **The runner** (`runner.py`), triggered by taking a job (`run_job`: one `execution.resume` under
   its owner string, then `JobRunner.run`): heartbeats its lease, seeds its queue from
   `pending_work`, takes pushes from its attempts' evaluators, starts an *item task* per unit of
-  work under a step capacity limiter, and settles the job attempt when the work is finished or
-  exhausted. Its module docstring is the reference for the loop, the queue, and the four ways a
+  work (for a step, only when the step has one of the slots of the step limit), and settles the
+  job attempt when the work is finished or exhausted. Its module docstring is the reference for the loop, the queue, and the four ways a
   run ends.
-- **The attempt task** (one per attempt, inside the runner): starts the attempt in one transaction
-  (`execution.start_attempt`), builds the live `Attempt` and its two helper tasks, runs the body
+- **The attempt task** (one per attempt, inside the runner): starts a workflow attempt in one
+  transaction (`execution.start_attempt`; the start worker starts a step attempt, in a group,
+  before the step's task exists), builds the live `Attempt` and its two helper tasks, runs the body
   through the shared driver and the in-process executor, waits for the attempt to end, and finally
   makes sure its outcome is closed in the ledger, whatever cancelled it.
 - **The recorder** (one per workflow attempt, `recorder.py`), triggered by the body acting: each
@@ -407,11 +410,12 @@ that does it.
    attempt whose process died before settling, then creates the first job attempt (active, with
    a fresh lease), refuses a fresh one
    (`JobRunningElsewhereError`), or takes a stale one over (evicting it).
-   `JobRunner.run` then opens one task group with the heartbeat task and runs the scheduling loop
+   `JobRunner.run` then opens one task group with the heartbeat task and the three worker tasks
+   (grouped entity reads, step starts, step completions), and runs the scheduling loop
    in its own task. The loop's first pass is the seed: `execution.settle`, which takes the job
    attempt's row and returns what is due, here the root.
-2. **The runner starts it.** For each due item the loop spawns an item task (`_run_item`), which
-   takes the step capacity limiter for a `StartStep`, then runs `execution.start_attempt` in one
+2. **The runner starts it.** For each due workflow item the loop spawns an item task
+   (`_run_workflow_item`), which runs `execution.start_attempt` in one
    transaction: take the job attempt's row (so the start serializes with an evict, cancel, or
    settle), insert the attempt `running` against the one-live index for an invocation, or take
    the cache entry for a step (create it, or replace exactly the current attempt the resolution
@@ -420,7 +424,12 @@ that does it.
    start makes its reads (the request, the resolution, the step's name) before taking the row,
    so the row is held only across its two writes; `start_attempt`'s docstring says why that is
    sound. `None` means
-   nothing to start after all. The attempt task (`_run_workflow_attempt`) builds the `Attempt`
+   nothing to start after all. A due step item waits in the runner's queue as its key alone,
+   with no task. The start worker (`JobRunner._start_queued_steps`) takes as many keys as the
+   step limit has free slots, starts them in one transaction (`JobRunner._serve_step_starts`,
+   which calls `execution.start_step_attempts` once for the group), and then spawns an item
+   task for each key (`_run_step_item`). A workflow attempt starts in a transaction of its own.
+   The attempt task (`_run_workflow_attempt`) builds the `Attempt`
    before its first `await`, so its `finally` covers the running row from here, seeds the attempt's
    view of the DAG from the recorded nodes (a node with a recorded value is loaded with it;
    everything derived is recomputed), starts its `Recorder` and `Evaluator` tasks in one task group, and runs the body:
@@ -464,7 +473,9 @@ that does it.
    inputs and its `StepRequest` are stored, the job's requests at their cache keys are recorded
    (`ledger.record_step_requests`) and resolved (`execution.resolve_steps`), each a few statements
    for all of the node's keys however many it has, a key nothing live owns is pushed as this job's
-   to run, and the spawns are recorded, in one transaction. A sliced input
+   to run, and the spawns are recorded, in one transaction. When that transaction commits, the
+   evaluator adds the step to the runner's `SharedInputsOfMappedSteps`, with the inputs that
+   more than one spawn refers to, until the node settles. A sliced input
    that names an entity storage does not have (a query can write any entity ID) makes storing it
    raise `UnknownReferenceError`, which is the run node's own error (`_fail_node`), and nothing is
    recorded for the node. Then it
@@ -482,7 +493,9 @@ that does it.
    attempt ending without a result, which no commit here saw); a step running under an attempt
    the runner does not hold is polled for from then on. Once all of a node's targets are
    done its value is `nodes.collect` of their results, and if any is stopped the node gets an error
-   marked as an interruption. Then it answers pending observes whose node has settled (the value,
+   marked as an interruption. A pass repeats these steps while an expansion or a collection
+   settles a run node (see `Evaluator.step`), so a node that takes the error of a failed
+   expansion gets the error in the same pass. Then it answers pending observes whose node has settled (the value,
    or `NodeFailedError` and an ending naming the node's origin), and, once the body has returned
    and every node has settled, stores the returned value (unless storage already holds it,
    `NodeState.stored`) and calls `execution.materialize_result` (`Evaluator._finish`), which
@@ -495,7 +508,14 @@ that does it.
    attempt itself has no recorder or evaluator: its task loads the inputs from the request entity,
    runs the step through `StepRun`, and `StepAttempt.complete` writes the result's entities, then
    records the result and closes the attempt as completed (`complete_step`) in a transaction that
-   writes only ledger rows; each waiting job takes the result itself. A step's `ctx.log` lines and
+   writes only ledger rows; each waiting job takes the result itself. The step attempts of a job
+   that finish at the same moment write their completions together: each hands its result to
+   the runner and waits (`StepAttempt.complete`). The completion worker
+   (`JobRunner._write_queued_completions`) takes the results that wait as one group, and
+   `attempts.close_group_as_completed` writes the entities of the group in one transaction
+   (`entities.flush_entity_stores`) and completes the group in a second one
+   (`execution.complete_step_attempts`). The worker then tells each attempt what became of its
+   result (`StepAttempt.finish_completion`), which ends the attempt. A step's `ctx.log` lines and
    its latest `ctx.preview` are buffered on the `StepAttempt` and written by a background flush
    task the attempt task runs for the attempt's life (the sole writer of both; every line is
    written, the preview at most once per `PREVIEW_INTERVAL` with a burst coalesced into its last,
@@ -522,7 +542,8 @@ that does it.
    the root has its result, `stopped` when nothing of the job is running and nothing is due, else
    it returns what is due for the loop to enqueue (`pending_work`, two queries over the status
    relations whatever the job's size). Evaluator pushes, not this pass, drive ordinary progress
-   from one step to the next; the pass recovers what a push missed. The runner
+   from one step to the next; the pass recovers what a push missed. The runner skips the
+   timed pass while a step waits for a slot (see `JobRunner._timed_reconcile_due`). The runner
    exits once the job attempt is settled and nothing is live. Settling wakes the job's topic, which
    is what `Jobs.wait` and other attempts' evaluators wait on.
 
@@ -663,15 +684,17 @@ revision making the same change, and `tests/test_runner_postgres_migrations.py` 
 revisions build exactly what `schema.py` declares. Revision `0001` creates the tables as fxtr
 first managed them with migrations (`migrations.FIRST_REVISION_TABLES` lists them, frozen, so a
 schema created before migrations can be checked against it); `0002` adds `job_entities`,
-`0003` adds `job_attempt_provenance.from_other_job`, and `0004` adds `attempt_previews`, which a
-schema created before migrations may have (`migrations.ALSO_CREATED_BEFORE_MIGRATIONS`). A `Database` may name a Postgres schema (`pg_schema`, a namespace within the server's
+`0003` adds `job_attempt_provenance.from_other_job`, `0004` adds `attempt_previews`, which a
+schema created before migrations may have (`migrations.ALSO_CREATED_BEFORE_MIGRATIONS`), and
+`0005` rewords the `step_requests` table comment. A `Database` may name a Postgres schema (`pg_schema`, a namespace within the server's
 database) that becomes every connection's `search_path`, so several independent runner states can
 share one server; the `database` test fixture uses this to give each test a fresh, throwaway
 namespace. It also carries the in-process wake signal ("Waking and polling"): `wake`, the
 one-shot waits `wait_for` and `wait_for_any`, and `subscribe`, which returns a `Subscription`, a
 standing wait on a changing set of topics that reports which of them woke.
 
-**`entities.py`.** `PostgresEntityStorage(database)` is the entity store, an
+**`entities.py`.** `PostgresEntityStorage(database, grouped_reads=None, shared_inputs_of_mapped_steps=None)`
+is the entity store, an
 `FxtrEntityStorage` over the `entities` table (cid, `type_tag` — the type id string — for inspection
 from SQL, the DRISL bytes, `created_at`; insert-only, identical content a no-op). The contract's
 `store_raw_data` never touches the database (the interface is async, but nothing here awaits) and
@@ -679,12 +702,14 @@ from SQL, the DRISL bytes, `created_at`; insert-only, identical content a no-op)
 (via `encode_for_store`) into a pending map in memory, and `flush(tx)` writes everything pending into
 the given transaction (in sorted cid order, so overlapping flushes cannot deadlock), registering an
 `on_commit` callback that marks the snapshot confirmed and drops it from pending; `flush()` with no
-argument opens its own transaction. "Known" means pending or *confirmed*, the ids this instance
+argument opens its own transaction. `flush_entity_stores(tx, stores)` is the same write for
+several instances in one insert, and the one implementation that `flush` calls. "Known" means pending or *confirmed*, the ids this instance
 has seen in the database: flushed ids, loaded ids, and the direct references of every loaded value
 (in the database by the storage invariant). An entity another process wrote is unknown to this
 instance until it is loaded or checked with `confirm_known(ids, tx=None)`, which queries the
 database (in the given transaction, so entities flushed into it count) and returns the known
-subset. Loads serve pending entities from memory and the rest from the database;
+subset. Loads serve pending entities from memory, then entities in the shared inputs of mapped steps that
+the instance was made with, and the rest from the database;
 `load_raw_data` decodes the value (`load_raw_data_many` many, in one query per batch of ids), while
 `load_raw_bytes(id)` returns the stored DRISL bytes and `type_tag` verbatim (or `None`), for a
 caller that wants the encoded form to pass through untouched.
@@ -695,6 +720,32 @@ writing context* with one natural commit point: a notebook client session, or on
 the runner, flushed in every transaction the attempt opens (so a node value can never reference an
 entity the database lacks) and dropped when the attempt's task ends. Instances may freely store the
 same content; the database deduplicates.
+
+`GroupedEntityReads(database)` reads the entities that many tasks load at the same moment with
+one query. A task calls `read(ids)`, and one other task runs `run()`, which reads the ids of
+every waiting load in one transaction. A `JobRunner` makes one, runs it, and passes it to the
+entity store of each attempt. An entity store without one reads each load alone, and so does a
+load while `run()` is not running. The module docstring ("Grouped reads") says which loads are
+never grouped.
+
+**`shared_inputs_of_mapped_steps.py`.** `SharedInputsOfMappedSteps` is a job runner's table of
+entity bytes for the inputs that the calls of a mapped step share, so that the calls do not each
+read those inputs from the database.
+
+- A `JobRunner` makes one table. The runner passes the table to the evaluator of each workflow
+  attempt and to the entity store of each attempt.
+- The evaluator adds a mapped step to the table when the step's expansion commits
+  (`add_mapped_step`), and removes the step when the step's run node settles or the attempt ends
+  (`remove_mapped_step`). An input is shared if more than one spawn of the run node refers to
+  the input's ID.
+- An entity store looks in the table before it reads the database (`get`). A store that read an
+  entity from the database gives the table the bytes (`add_if_referenced`), and the table keeps
+  them if a shared input refers to that entity.
+- The table has an input only while a mapped step that shares the input is in the table, so
+  the table has no size limit and no eviction. The module docstring says what keeps the table
+  correct.
+- To change when a store reads from the table or gives bytes to the table, change
+  `PostgresEntityStorage.load_raw_bytes_many`.
 
 **`project_arrays.py`.** `ProjectArrays(database, entities)` holds the *project arrays*: the
 project's named arrays, declared once with an `ArrayType` (`create_array`, idempotent for the same
@@ -784,12 +835,17 @@ follows the same rule for the version tokens' count of a job's bindings.
 **`execution.py`.** The execution state, the policy, and the ownership model, read in the order
 its module docstring gives: job attempts and the lease (`create_job_attempt`,
 `active_job_attempt`, `lock_job_attempt`, `heartbeat`, `evict`, `cancel`); what is due
-(`pending_work`, `start_attempt` returning `Started` / `StartedStep` / `None`); attempts
+(`pending_work`, `start_attempt` returning `Started` / `StartedStep` / `None`, and
+`start_step_attempts`, the same rules for the steps at many keys, with each statement run once
+for all of them, and with the cache entry of every key locked in key order by one statement);
+attempts
 (`guard`, `guard_step`, `materialize_result`, `close_attempt`, and `settle`, which returns a
 `Settlement`: the job attempt it settled or what is due); steps (`resolve_step` → `Bound` /
 `Completed` / `RunIt` / `Pending` / `ConflictingEntry`, `take_step_result`, and `resolve_steps` /
 `take_step_results`, the same rules for many keys, reading each kind of row once for all of them
-and the one implementation the single-key forms call; `complete_step`,
+and the one implementation the single-key forms call; `complete_step`, and
+`complete_step_attempts`, which guards and completes many step attempts with each statement run
+once for all of them, and leaves out an attempt that is not running;
 `close_step_attempt`, `clear_cache_entry`, which can require the entry to offer a given step
 result, `adopt_step_result`, and `cache_conflicts`, a job's conflicts from the step relation); `statuses` and `step_statuses`
 (with `status` and `step_status`, one target's), the evaluator's one view of its children or steps,
@@ -804,10 +860,12 @@ approval flows, or holding abandoned work are local changes here.
 
 **`runner.py`.** `JobRunner(database, job_attempt, *, execute, limits, settings,
 verify_determinism)` and `run_job(database, job_id, registry, *, code_version, ...)`; `RunLimits` (concurrent steps;
-workflow bodies are unbounded), `RunnerSettings` (the heartbeat, reconciliation, and poll
+workflow bodies are unbounded; and `workers`, which makes the client and `run_job` run steps
+through a `WorkerPool`, see `../CODE_OVERVIEW.md`), `RunnerSettings` (the heartbeat, reconciliation, and poll
 intervals), `WorkSink` (what an evaluator pushes work onto, and asks whether the runner holds an
 item), `JobEvictedError`. The module docstring
-is the reference for the queue's four sources, the item tasks, settling, and the four ways a run
+is the reference for the queue's four sources, the item tasks, the three worker tasks (grouped
+entity reads, step starts, and step completions), settling, and the four ways a run
 ends; "The life of an attempt" above walks the attempt task. The runner logs one INFO line when an
 attempt starts and one when it ends (WARNING when it failed), naming the job by its id's first
 eight hex digits; this is the progress output the CLI shows.
@@ -822,8 +880,8 @@ database in `tests/test_runner_postgres_evaluator.py`; `evaluate` skips run node
 evaluator task expands and collects. It computes a query node like any other derived node,
 through `nodes.compute`, which runs the plan in DuckDB on the event loop's thread; a query's value
 is not stored for its own sake, so a restarted attempt runs the query again. `attempts.py`'s `StepAttempt` is a step attempt's runtime
-object: an entity store and the same ending-and-closing lifecycle, with `complete` recording the
-result, plus the log buffer, the waiting preview, and the background flush task (`flush`,
+object: an entity store and the same ending-and-closing lifecycle, with `complete` handing the
+result to the runner's completion worker (or recording the result itself when there is no runner), plus the log buffer, the waiting preview, and the background flush task (`flush`,
 started by the attempt task) that is the sole writer of the step's `ctx.log` lines and preview.
 
 **`jobs.py`.** `Jobs` (`client.jobs`) is the local inspection surface: `create(workflow, inputs,
@@ -936,6 +994,7 @@ over once its lease is stale); resuming a step directly by key.
 ## Tests
 
 - `tests/test_runner_postgres_database.py`, `test_runner_postgres_entities.py`,
+  `test_runner_postgres_shared_inputs_of_mapped_steps.py`,
   `test_runner_postgres_json_values.py`, `test_runner_postgres_project_arrays.py`,
   `test_runner_postgres_client.py`: the plumbing (transactions, the wake signal's one-shot waits
   and standing subscriptions), the entity store, the codec, project arrays and
@@ -989,8 +1048,10 @@ over once its lease is stale); resuming a step directly by key.
   fallback intervals out of reach), holding an item and waking its topic, the running row covered from the moment it
   exists (a task cancelled while seeding or loading), the heartbeat noticing an eviction, a cancel
   from elsewhere and an interrupt draining, a cancel from another process interrupting what waits
-  at the next heartbeat, a second interrupt abandoning, the step limiter, a step
-  held by an evicted job attempt taken over.
+  at the next heartbeat, a second interrupt abandoning, the step limit, a step
+  held by an evicted job attempt taken over, a queued step having no task, grouped starts and
+  grouped completions with their fallbacks, and what a cancelled runner does with the starts
+  and the results that are in flight.
 - `tests/test_runner_postgres_jobs.py`: jobs end to end through `run_job` and a runner in a second
   task: failures, a runner stopped mid-body and the job resumed, determinism, the verification run, a
   project array snapshot as a root input, job inspection, child workflows, steps across jobs (sharing an attempt, a clear leaving

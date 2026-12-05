@@ -75,6 +75,7 @@ are fixed lets it complete); any error of its own makes it *failed*.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import itertools
 from collections.abc import Mapping, Sequence
@@ -83,7 +84,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 
 from fxtr.core.entities import BoundID
-from fxtr.core.entity_data import UnknownReferenceError
+from fxtr.core.entity_data import EntityID, UnknownReferenceError
 from fxtr.entity_defns.array import Array, ArrayType, Key
 from fxtr.experiment.workflows import append_mapped_key, join_path
 from fxtr.runner import nodes
@@ -98,6 +99,7 @@ from fxtr.runner.postgres.execution import (
     step_topic,
 )
 from fxtr.runner.postgres.ledger import CacheAddressReuseError, SpawnRecord
+from fxtr.runner.postgres.shared_inputs_of_mapped_steps import SharedInputsOfMappedSteps
 from fxtr.runner.session import (
     AttemptClosedError,
     AttemptError,
@@ -262,6 +264,10 @@ class Evaluator:
             the attempt waits on a target no commit of this process is sure to announce.
         reconcile_interval: The same wait while every target is this process's own to run: a
             safety net, since its commits wake this task.
+        shared_inputs_of_mapped_steps: The runner's table of the inputs that the calls of a
+            mapped step share. The evaluator adds a step to the table when it expands the step,
+            and removes the step when the step's run node settles
+            (:meth:`_keep_shared_inputs`). With ``None``, the evaluator adds nothing.
     """
 
     def __init__(
@@ -272,10 +278,15 @@ class Evaluator:
         *,
         poll_interval: float,
         reconcile_interval: float,
+        shared_inputs_of_mapped_steps: SharedInputsOfMappedSteps | None = None,
     ) -> None:
         self._attempt = attempt
         self._database = database
         self._sink = sink
+        self._shared_inputs_of_mapped_steps = shared_inputs_of_mapped_steps
+        # The run nodes whose mapped steps this evaluator added to the runner's table of shared
+        # inputs and has not yet removed.
+        self._mapped_steps_with_shared_inputs: set[NodeIdentity] = set()
         self._poll_interval = poll_interval
         self._reconcile_interval = reconcile_interval
         # The results of each run node's targets found done so far. A target once done stays
@@ -307,6 +318,8 @@ class Evaluator:
                 await self.step()
         finally:
             self._subscription.close()
+            for identity in list(self._mapped_steps_with_shared_inputs):
+                self._stop_keeping_shared_inputs(identity)
 
     async def _wait_for_change(self) -> None:
         """Wait until the recorder has published something, a target this attempt waits on
@@ -353,19 +366,30 @@ class Evaluator:
         self._polled.discard(topic)
 
     async def step(self) -> None:
-        """One evaluation pass: compute what is computable, expand run nodes whose inputs have
-        values, collect those whose children have finished, compute what the collected values
-        make computable, answer the observes that have settled, and finish the attempt if its
-        return has settled."""
+        """Do one evaluation pass.
+
+        The pass computes, expands, and collects again while an expansion or a collection
+        settles a run node. A settled run node can make other nodes ready: a node that takes its
+        value, or a node that takes its error. Nothing wakes the evaluator for a change that it
+        made itself.
+        """
         attempt = self._attempt
-        evaluate(attempt.dag)
-        await self._expand_ready()
-        if attempt.ended:
-            return
-        await self._collect()
-        if attempt.ended:
-            return
-        evaluate(attempt.dag)
+        # PERF: without this loop, a node that takes a run node's output is settled only when
+        # the fallback interval passes, 10 s by default. This holds for a step that takes
+        # another step's output, and for a node that takes the error of a step whose expansion
+        # failed. The tests named ``..._without_a_fallback_pass`` in
+        # ``test_runner_postgres_runner.py`` fail if the loop goes, or if the loop stops after
+        # an expansion that settled a run node.
+        while True:
+            evaluate(attempt.dag)
+            expansion_settled_any = await self._expand_ready()
+            if attempt.ended:
+                return
+            collection_settled_any = await self._collect()
+            if attempt.ended:
+                return
+            if not (expansion_settled_any or collection_settled_any):
+                break
         observed_failure = self._answer_observes()
         if observed_failure is not None:
             # The body asked for a node that failed. Its observe call already got NodeFailedError;
@@ -375,12 +399,19 @@ class Evaluator:
         if attempt.returned is not None:
             await self._finish()
 
-    async def _expand_ready(self) -> None:
+    async def _expand_ready(self) -> bool:
         """Settle what can be settled about the run nodes that are not expanded yet: a run node
         with a failed input takes the input's error like any other node (:func:`ready_inputs`); a
         run node whose inputs all have values is expanded (:meth:`_expand` for a child workflow,
-        :meth:`_expand_step` for a step). Run nodes with an unsettled input wait."""
+        :meth:`_expand_step` for a step). Run nodes with an unsettled input wait.
+
+        Returns:
+            ``True`` if this call settled a run node. A run node is settled here when it takes
+            the error of an input, and when its expansion fails. An expansion that succeeds does
+            not settle the node: the node gets its value in a collection.
+        """
         attempt = self._attempt
+        settled_any = False
         for identity, state in list(attempt.dag.items()):
             node = state.node
             if state.settled or identity in attempt.spawns:
@@ -389,14 +420,17 @@ class Evaluator:
                 continue
             inputs = ready_inputs(attempt.dag, state)
             if inputs is None:
+                settled_any = settled_any or state.settled
                 continue
             named = {str(k): v for k, v in inputs.items()}
             if isinstance(node, nodes.RunChildWorkflow):
                 await self._expand(identity, node, named)
             else:
                 await self._expand_step(identity, node, named)
+            settled_any = settled_any or state.settled
             if attempt.ended:
-                return
+                return settled_any
+        return settled_any
 
     def _push_on_commit(self, tx: Transaction, item: execution.WorkItem) -> None:
         """Queue one unit of work the transaction is creating, once it has committed: nothing is
@@ -493,21 +527,30 @@ class Evaluator:
             self._fail_node(identity, exc)
             return
         requests: list[tuple[Key, str, BoundID[StepRequest]]] = []
+        # How many spawns refer to each input, by the input's content ID.
+        spawns_of_input: collections.Counter[bytes] = collections.Counter()
         try:
             for spawn in expansion.spawns:
                 refs = {
                     name: await attempt.entities.store(array)
                     for name, array in spawn.inputs.items()
                 }
+                spawns_of_input.update({ref.entity_id.cid for ref in refs.values()})
                 request = await attempt.entities.store(request_for(node, refs))
                 requests.append((spawn.key, cache_key(node, spawn.mapped), request))
         except UnknownReferenceError as exc:
             self._fail_node(identity, exc)
             return
+        shared_inputs = await self._shared_inputs(spawns_of_input)
         try:
             async with self._database.transaction() as tx:
                 active = await execution.guard(tx, attempt.id)
                 await attempt.entities.flush(tx)
+                if shared_inputs:
+                    # After the commit: the table may have only committed entities. Registered
+                    # before the pushes below, so that the table has the inputs before the
+                    # runner can start a spawn.
+                    tx.on_commit(lambda: self._keep_shared_inputs(identity, shared_inputs))
                 # A node can spawn many thousands of steps: record and resolve them all in a few
                 # statements, not a few per key.
                 by_key = {key: request for _, key, request in requests}
@@ -532,9 +575,72 @@ class Evaluator:
             return
         attempt.spawns[identity] = tuple(spawned)
 
-    async def _collect(self) -> None:
+    async def _shared_inputs(
+        self, spawns_of_input: Mapping[bytes, int]
+    ) -> dict[bytes, tuple[bytes, str]]:
+        """Give the inputs that more than one spawn of an expansion refers to.
+
+        An input that is not mapped has the same bytes for every spawn. So the input has one
+        content ID, and every spawn refers to that ID.
+
+        Args:
+            spawns_of_input: How many spawns refer to each input that the expansion stored in
+                the attempt's entity store, by the input's content ID.
+
+        Returns:
+            The stored bytes and the type tag of each shared input, by content ID. Empty if this
+            evaluator has no table of shared inputs of mapped steps.
+        """
+        if self._shared_inputs_of_mapped_steps is None:
+            return {}
+        ids = [EntityID(cid=cid) for cid, spawns in spawns_of_input.items() if spawns > 1]
+        # The expansion has just stored these inputs, so the attempt's entity store gives their
+        # bytes from memory.
+        loaded = await self._attempt.entities.load_raw_bytes_many(ids)
+        return {
+            entity_id.cid: entity
+            for entity_id, entity in zip(ids, loaded, strict=True)
+            if entity is not None
+        }
+
+    def _keep_shared_inputs(
+        self, identity: NodeIdentity, shared_inputs: Mapping[bytes, tuple[bytes, str]]
+    ) -> None:
+        """Add a mapped step to the runner's table of shared inputs, so that each spawn of the
+        step loads the shared inputs from memory. The step stays in the table until its run node
+        settles or the attempt ends.
+
+        Call this only when the expansion's transaction has committed.
+
+        Args:
+            identity: The step's run node.
+            shared_inputs: The stored bytes and the type tag of each input that more than one
+                spawn refers to, by content ID.
+        """
+        assert self._shared_inputs_of_mapped_steps is not None
+        # PERF: without this, each call of a mapped step reads the inputs that the calls share
+        # from the database. ``test_step_calls_do_not_read_an_input_that_they_share`` counts the
+        # reads.
+        self._shared_inputs_of_mapped_steps.add_mapped_step(
+            (self._attempt.id, identity), shared_inputs
+        )
+        self._mapped_steps_with_shared_inputs.add(identity)
+
+    def _stop_keeping_shared_inputs(self, identity: NodeIdentity) -> None:
+        """Remove what :meth:`_keep_shared_inputs` added for a run node. Nothing to do
+        if nothing was added for the node."""
+        if identity in self._mapped_steps_with_shared_inputs:
+            assert self._shared_inputs_of_mapped_steps is not None
+            self._mapped_steps_with_shared_inputs.discard(identity)
+            self._shared_inputs_of_mapped_steps.remove_mapped_step((self._attempt.id, identity))
+
+    async def _collect(self) -> bool:
         """Give every expanded, unsettled run node its value once all its targets have finished,
         or an interruption if any target has failed.
+
+        Returns:
+            ``True`` if this call settled a run node. A run node is settled when it gets its
+            value or its error.
 
         A pass judges the targets marked for it (:meth:`_wait_for_change`) and, of a run node
         seen for the first time, those the runner does not hold (:meth:`_watch`). They are read
@@ -585,7 +691,8 @@ class Evaluator:
         if targets:
             await self._judge(targets, failures)
             if attempt.ended:
-                return
+                return False
+        settled_any = False
         for identity, state in pending.items():
             node = state.node
             assert isinstance(node, nodes.RunChildWorkflow | nodes.RunStep)
@@ -614,8 +721,11 @@ class Evaluator:
             else:
                 continue
             # Settled: whatever of it is still outstanding is no longer waited on.
+            settled_any = True
+            self._stop_keeping_shared_inputs(identity)
             for spawn in attempt.spawns[identity]:
                 self._forget(_topic(spawn), identity, spawn.key)
+        return settled_any
 
     async def _judge(
         self,

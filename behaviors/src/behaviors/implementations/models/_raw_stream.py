@@ -1,5 +1,5 @@
 """Sending codec-rendered and forwarded requests through a provider SDK client, and decoding the
-raw streamed response.
+raw response, streamed or whole.
 
 The two SDKs (anthropic, openai) are Stainless-generated and share the same base client. The SDK
 stays in charge of everything about the request that is the provider account's business:
@@ -168,6 +168,11 @@ class _UpstreamBody:
     cancelled, that await is cut off, and every later `aclose` sees the mark and does nothing,
     leaving the upstream request open. So a read that did not reach the end is closed again at the
     underlying stream, shielded and bounded.
+
+    Every read of a response body goes through this class, so it also keeps two rules for each
+    caller. A cancelled read raises the cancellation, even when httpx2's close inside the
+    iteration fails and raises an `httpx2.HTTPError` in its place. And a close that fails does
+    not raise: by then, the read has already decided the result.
     """
 
     def __init__(self, response: httpx2.Response) -> None:
@@ -175,17 +180,26 @@ class _UpstreamBody:
         self._read_to_end = False
 
     async def chunks(self) -> AsyncIterator[bytes]:
-        async for chunk in self._response.aiter_bytes():
-            yield chunk
+        try:
+            async for chunk in self._response.aiter_bytes():
+                yield chunk
+        except httpx2.HTTPError as exc:
+            cancellation = _cancellation_behind(exc)
+            if cancellation is not None:
+                raise cancellation from None
+            raise
         self._read_to_end = True
 
     async def aclose(self) -> None:
         response = self._response
         with anyio.move_on_after(_CLOSE_TIMEOUT_S, shield=True):
-            if not response.is_closed:
-                await response.aclose()
-            elif not self._read_to_end and isinstance(response.stream, httpx2.AsyncByteStream):
-                await response.stream.aclose()
+            try:
+                if not response.is_closed:
+                    await response.aclose()
+                elif not self._read_to_end and isinstance(response.stream, httpx2.AsyncByteStream):
+                    await response.stream.aclose()
+            except httpx2.HTTPError as exc:
+                _logger.debug("closing an upstream response failed: %s", exc)
 
 
 def _spelling(client: SdkClient) -> dict[str, str]:
@@ -247,11 +261,16 @@ async def call_and_decode(
     callback: StreamEventCallback,
     relative_path: Callable[[str], str] = lambda path: path,
     workarounds: WorkaroundLedger | None = None,
+    streaming: bool = True,
+    before_send: Callable[[EncodedRequest], None] | None = None,
 ) -> ModelResponse | ModelCallFailure:
     """One model call: adapt `request` and render it with the codec, send it, classify a non-200
-    with the codec, decode a 200 stream through it. A transport failure before any response is
-    an `overloaded` result; after the stream has started it ends the stream as a failure result
-    too (see `decode_stream`). Every codec call is a `_codec_step`.
+    with the codec, decode a 200 stream through it. With `streaming` false, the request asks for
+    one whole response, the codec decodes that body, and `callback` gets no events. A transport
+    failure before any response is an `overloaded` result; after the stream has started it ends
+    the stream as a failure result too (see `decode_stream`). Every codec call is a
+    `_codec_step`. `before_send` sees each encoded request before it is sent, and can refuse it
+    by raising.
 
     Each attempt is prepared whole before anything is decided: the codec's `adapt_request`, the
     model API's applicable `workarounds` (`_workarounds`), rendering, and the workarounds' wire
@@ -282,7 +301,8 @@ async def call_and_decode(
 
     def encode(adapted_request: ModelRequest) -> EncodedRequest:
         return _codec_step(
-            "encode_request", lambda: codec.encode_request(model, adapted_request, streaming=True)
+            "encode_request",
+            lambda: codec.encode_request(model, adapted_request, streaming=streaming),
         )
 
     def prepare(workarounds_to_apply: list[RejectionWorkaround]) -> _Attempt:
@@ -327,7 +347,11 @@ async def call_and_decode(
     prepared, applied = current.ready, current.applied
     if policy.refuses(prepared.losses) is not None:
         return local_refusal(prepared.losses)
-    result = await _send_prepared(client, codec, prepared, options_type, relay, relative_path)
+    if before_send is not None:
+        before_send(prepared.encoded)
+    result = await _send_prepared(
+        client, codec, prepared, options_type, relay, relative_path, streaming=streaming
+    )
     while isinstance(result, ModelCallFailure):
         failure = result
         candidates = [
@@ -357,7 +381,11 @@ async def call_and_decode(
         prepared, applied = retry.ready, retry.applied
         if delivered:
             await callback(StreamRestart())
-        result = await _send_prepared(client, codec, prepared, options_type, relay, relative_path)
+        if before_send is not None:
+            before_send(prepared.encoded)
+        result = await _send_prepared(
+            client, codec, prepared, options_type, relay, relative_path, streaming=streaming
+        )
         if isinstance(result, ModelCallFailure) and workaround.recognizes(prepared, result):
             # The same rejection: it was not the fix. It leaves the attempt too, so a later
             # workaround's success cannot confirm it.
@@ -431,6 +459,8 @@ async def _send_prepared(
     options_type: RequestOptionsType,
     callback: StreamEventCallback,
     relative_path: Callable[[str], str],
+    *,
+    streaming: bool,
 ) -> ModelResponse | ModelCallFailure:
     """Send a prepared attempt and decode the provider's answer, carrying the attempt's losses."""
     encoded = prepared.encoded
@@ -440,7 +470,7 @@ async def _send_prepared(
         )
     except httpx2.HTTPError as exc:
         return dataclasses.replace(transport_failure(exc), adaptation_losses=prepared.losses)
-    if response.status_code != 200:
+    if response.status_code != 200 or not streaming:
         upstream = _UpstreamBody(response)
         try:
             body = b"".join([chunk async for chunk in upstream.chunks()])
@@ -449,8 +479,11 @@ async def _send_prepared(
         finally:
             await upstream.aclose()
         status = response.status_code
-        failure = _codec_step("decode_failure", lambda: codec.decode_failure(status, body))
-        return dataclasses.replace(failure, adaptation_losses=prepared.losses)
+        if status == 200:
+            result = _codec_step("decode_response", lambda: codec.decode_response(body))
+        else:
+            result = _codec_step("decode_failure", lambda: codec.decode_failure(status, body))
+        return dataclasses.replace(result, adaptation_losses=prepared.losses)
     decoder = _codec_step("sse_decoder", codec.sse_decoder)
     result = await decode_stream(response, decoder, callback)
     return dataclasses.replace(result, adaptation_losses=prepared.losses)
@@ -537,11 +570,6 @@ async def decode_stream(
             for event in events:
                 await callback(event)
     except httpx2.HTTPError as exc:
-        if _raised_while_cancelled(exc):
-            # httpx2 closes the response inside the iteration when it is cancelled, so a failing
-            # close surfaces here in place of the cancellation; returning a result would swallow
-            # it.
-            raise
         return ModelCallFailure(
             category="overloaded",
             description=f"stream failed mid-response: {exc}"[:MAX_FAILURE_DESCRIPTION],
@@ -552,15 +580,15 @@ async def decode_stream(
     return _codec_step("decode_response", decoder.finish)
 
 
-def _raised_while_cancelled(exc: BaseException) -> bool:
-    """Whether `exc` was raised while a cancellation was being handled."""
+def _cancellation_behind(exc: BaseException) -> BaseException | None:
+    """The cancellation that was being handled when `exc` was raised, if there was one."""
     cancelled = anyio.get_cancelled_exc_class()
     context = exc.__context__
     while context is not None:
         if isinstance(context, cancelled):
-            return True
+            return context
         context = context.__context__
-    return False
+    return None
 
 
 def transport_failure(exc: Exception) -> ModelCallFailure:

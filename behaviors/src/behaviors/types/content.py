@@ -1,7 +1,8 @@
 """Content blocks that make up chat messages."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from behaviors.types.cache_control import CacheControl
 from behaviors.types.json import JSONObject
@@ -29,26 +30,25 @@ class ContentText(TaggedDataclass, fxtr_type=behaviors_type("ContentText.v1")):
     type: Literal["text"] = "text"
 
 
-ReasoningForm = Literal["full", "summary", "redacted"]
-"""What a reasoning block's text is.
-
-- `full`: the model's own reasoning, e.g. `reasoning_content` from sglang or vLLM, OpenRouter's
-  `reasoning` and `reasoning.text` entries, or a Responses `reasoning` item's `content`.
-- `summary`: a provider-written summary of it, e.g. an Anthropic `thinking` block (summarized on
-  Claude 4+ models), a Responses reasoning `summary`, or a Gemini thought part (`thought: true`).
-  A reasoning item that came without a summary is a summary with empty text.
-- `redacted`: the provider withheld the reasoning (an Anthropic `redacted_thinking` block); the
-  text is empty.
-"""
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ContentReasoning(
     TaggedDataclass,
     # Provisional version bump: see behaviors/types/namespace.py.
-    fxtr_type=behaviors_type("ContentReasoning.v2"),
+    fxtr_type=behaviors_type("ContentReasoning.v3"),
 ):
     """Reasoning the model produced before its answer, and the provider state that continues it.
+
+    A provider shows reasoning as up to two texts. Each text has a field of its own:
+
+    - `reasoning` is the model's own reasoning. Examples are `reasoning_content` from sglang or
+      vLLM, OpenRouter's `reasoning` and `reasoning.text` entries, and the `content` of a
+      Responses `reasoning` item.
+    - `summary` is a summary of the reasoning that the provider wrote. Examples are the text of
+      an Anthropic `thinking` block, the `summary` of a Responses `reasoning` item, and a Gemini
+      thought part.
+
+    A block can have one text, both, or neither. A block has neither text when the provider
+    sent only state, and when the provider withheld the reasoning (`redacted`).
 
     Providers that reason ask for some state back on the next request of a conversation: an
     Anthropic thinking block's signature, an OpenAI reasoning item's encrypted content, a Gemini
@@ -65,16 +65,82 @@ class ContentReasoning(
     ids) loses its state at a harness.
 
     Attributes:
-        text: The reasoning text, as `form` describes it (may be empty).
-        form: What the text is (see `ReasoningForm`).
+        reasoning: The model's own reasoning, or None if the provider did not show it.
+        summary: The provider's summary of the reasoning, or None if there is none.
+        redacted: Whether the provider withheld the reasoning for safety (an Anthropic
+            `redacted_thinking` block). A redacted block has no `reasoning` and no `summary`.
+            A block with neither text is not redacted unless this is True: a provider also
+            sends a block with only state when it shows no summary.
         reasoning_state: The provider state to send back with this block, or None if the
             provider attached none.
+
+    The fields are given by name: both texts are strings, so a call that gave them by position
+    could put one in the place of the other.
+
+    Raises:
+        ValueError: If `reasoning` or `summary` is an empty string. A text that is absent is
+            None. Also if `redacted` is True and the block has a text.
     """
 
-    text: str
-    form: ReasoningForm
+    reasoning: str | None
+    summary: str | None
+    redacted: bool = False
     reasoning_state: DynamicData | None = None
     type: Literal["reasoning"] = "reasoning"
+
+    def __post_init__(self) -> None:
+        if self.reasoning == "" or self.summary == "":
+            raise ValueError("a reasoning block's text that is absent is None, not empty")
+        if self.redacted and (self.reasoning is not None or self.summary is not None):
+            raise ValueError("a redacted reasoning block has no reasoning and no summary")
+
+
+def upcast_content_reasoning_v2(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert the fields of a stored `ContentReasoning.v2` block to the current fields.
+
+    A `ContentReasoning.v2` block has two fields that the current block does not have:
+
+    - `text` is the reasoning text. The text can be empty.
+    - `form` says what the text is: `"full"` for the model's own reasoning, `"summary"` for the
+      provider's summary, and `"redacted"` for reasoning that the provider withheld.
+
+    Code that loads stored v2 blocks calls this function on the stored fields. The function
+    reads and returns plain data, and builds no `ContentReasoning`.
+
+    Args:
+        data: The stored fields of one reasoning block. If `form` is absent, the function
+            reads the text as the model's own reasoning.
+
+    Returns:
+        A new mapping. `reasoning`, `summary` and `redacted` take the place of `text` and
+        `form`. An empty string text becomes None. A text of another type is kept, so that the
+        loader's type check rejects the text. Every other key is kept as stored, a `$type` key
+        included. If `data` has no `text` and no `form`, the result is a copy of `data`.
+
+    Raises:
+        ValueError: If `form` is not one of the three values. If `data` has `text` or `form`
+            and also a current field (`reasoning`, `summary` or `redacted`), because a stored
+            block has one shape or the other. If `form` is `"redacted"` and the text is not
+            empty, because the current block cannot hold that text.
+    """
+    if "text" not in data and "form" not in data:
+        return dict(data)
+    mixed = sorted(key for key in ("reasoning", "summary", "redacted") if key in data)
+    if mixed:
+        raise ValueError(f"a stored reasoning block has text or form, and also {mixed}")
+    text = data.get("text")
+    if text == "":
+        text = None
+    form = data.get("form", "full")
+    if form not in ("full", "summary", "redacted"):
+        raise ValueError(f"unknown form {form!r} in a stored reasoning block")
+    if form == "redacted" and text is not None:
+        raise ValueError("a stored redacted reasoning block has text, which the block cannot keep")
+    converted = {key: value for key, value in data.items() if key not in ("text", "form")}
+    converted["reasoning"] = text if form == "full" else None
+    converted["summary"] = text if form == "summary" else None
+    converted["redacted"] = form == "redacted"
+    return converted
 
 
 @dataclass(frozen=True)

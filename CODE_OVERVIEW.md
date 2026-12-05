@@ -107,6 +107,13 @@ tab only when no page is open.
 - **The view bundle contract** is `fxtr-view`'s `view_bundle.ts` (`VIEW_API_VERSION`, the manifest,
   the shared modules); fxtr's `project/views.py` mirrors its constants, and a test checks the two
   agree.
+- **Coding agents read jobs through fxtr's read commands**:
+  `fxtr jobs steps|output|invocation|code|link|open` and `fxtr entities show` read a local
+  project through fxtr's job inspector (`runner/postgres/debug_web/job_inspector.py`). A
+  citation is checked and placed by its entity's citation format (`project/citation_formats.py`),
+  which fxtr finds in the project's own modules, and in libraries through the entry-point group
+  `fxtr.citation_formats`: behaviors gives its line citations that way, and prompt text through
+  `fxtr.entity_prompt_text`, so fxtr still imports nothing of behaviors.
 - **Renderers are keyed by name**: entity renderers by `$type`, invocation renderers by a step's or
   workflow's registered name (`name=` of `@step` / `@workflow`).
 - **Shipped files**: `fxtr/hatch_build.py` puts the built frontend and the `ts/` packages a
@@ -134,7 +141,8 @@ tab only when no page is open.
 - **Pre-commit** runs Ruff, the lockfile checks, Pyright for each package and example project, a
   check of fxtr's and behaviors' versions and behaviors' fxtr range
   (`scripts/release_version.py check`), and a check that every copy of the `LICENSE` and `NOTICE`
-  matches.
+  matches. `.pre-commit-config.yaml` pins an exact stable Node version for Node hooks, on the
+  same major as `.nvmrc`, so their setup does not need to parse Node's release list.
 - **CI** (`.github/workflows/ci.yml`, GitHub Actions) runs on every pull request and push to main:
   the pre-commit hooks over all files; the pytest suite against a Postgres service, with both
   locked and lowest allowed direct dependencies; behaviors' tests against the lowest fxtr its range allows, from PyPI; the pnpm workspace's typecheck and
@@ -148,3 +156,26 @@ tab only when no page is open.
 - **Releases.** fxtr and behaviors have independent PEP 440 versions, and behaviors requires a
   bounded range of fxtr versions; `scripts/release_version.py` (its docstring has the rules) checks
   and sets them.
+
+## Performance markers
+
+A comment that starts with `PERF:` marks code that is easy to change in a way that makes fxtr
+measurably slower, where the code does not show that by itself. It is a marker to search for, as
+`TODO` is.
+
+```python
+# PERF: <what gets slower, with a number>. <the test or the measurement that shows it>.
+```
+
+- **When to write one.** A reasonable-looking edit to the code would cost time or memory, and a
+  reader could not tell from the code. Do not mark code that is only efficient.
+- **Say what it costs.** Name what gets slower and by how much: "starts 10 s later", not "is
+  slow".
+- **Name the proof.** Give the test that fails or the measurement that shows the cost, so that a
+  reader can check the claim and so that a stale marker can be found.
+- **Keep it short.** A few lines. The reasoning belongs in the docstring.
+- **Describe the code as it is.** A marker follows the same rule as every comment: no history.
+- **Other languages** use their own comment sign: `// PERF:` in TypeScript.
+
+`grep -rn "PERF:"` lists every marker. A marker only warns: a test that fails when the cost comes
+back is what prevents it, so prefer a marker that names one.

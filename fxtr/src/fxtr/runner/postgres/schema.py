@@ -748,8 +748,8 @@ step_requests = Table(
     ),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     comment="The relational face of every step request the system has seen: the fields of the"
-    " request entity a query needs (claim matches a worker's StepSpec on step_name), keyed by"
-    " the fingerprint, the way nodes are stored as rows beside"
+    " request entity a query needs (step_name, which a job's status shows and cache selections"
+    " filter by), keyed by the fingerprint, the way nodes are stored as rows beside"
     " their identity. One row per distinct call, written when the call is first requested and"
     " never changed; attempts and cache entries reference it.",
 )

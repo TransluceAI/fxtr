@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { sequence, type Columns } from '../src/panes/columns'
-import { columnsFromUrl, formatUrlState, parseUrlState, readSnapshot, snapshotState, urlPanelsOf, type UrlState } from '../src/lib/urlState'
+import {
+  columnsFromUrl, formatUrlState, impliedCard, impliedWorkflow, isImpliedWorkflow, parseUrlState, readSnapshot, snapshotState, urlPanelsOf,
+  type UrlState, type UrlWorkflow,
+} from '../src/lib/urlState'
+import type { ShownStep } from '../src/panes/useColumns'
 
 const state: UrlState = {
   job: 'job-a',
@@ -99,5 +103,45 @@ describe('the history entry snapshot', () => {
     expect(readSnapshot(entry, 'b')).toBeNull()
     expect(readSnapshot(null, 'a')).toBeNull()
     expect(readSnapshot({ fxtrViewer: { version: 2, job: 'a' } }, 'a')).toBeNull()
+  })
+})
+
+describe('what the panels say of the center', () => {
+  /** A panel on the step judge of the run of outer at model sonnet, at one of its rows. */
+  const judge: ShownStep = { location: { root: 'step', steps: ['outer', 'judge'], path: [] }, env: { model: 'sonnet', prompt: 3 } }
+  const workflow = (view: string, steps: string[], keys: UrlWorkflow['keys'] = {}): UrlWorkflow =>
+    ({ address: { view, location: { root: 'step', steps, path: [] } }, keys })
+
+  it("imply the workflow the first step shown is in, in the trace, with its panel's bindings; the root with none", () => {
+    expect(impliedWorkflow(judge)).toEqual(workflow('trace', ['outer'], { model: 'sonnet', prompt: 3 }))
+    expect(impliedWorkflow(null)).toEqual(workflow('trace', []))
+    // The root workflow itself is in no other.
+    expect(impliedWorkflow({ location: { root: 'step', steps: [], path: ['output'] }, env: {} })).toEqual(workflow('trace', []))
+  })
+
+  it('say which workflow the viewer leaves out of its URL: only the one a link without it would show', () => {
+    expect(isImpliedWorkflow(workflow('trace', ['outer'], { model: 'sonnet' }), judge)).toBe(true)
+    expect(isImpliedWorkflow(workflow('flowchart', ['outer'], { model: 'sonnet' }), judge)).toBe(false)
+    expect(isImpliedWorkflow(workflow('trace', ['outer'], { model: 'opus' }), judge)).toBe(false)
+    expect(isImpliedWorkflow(workflow('trace', []), judge)).toBe(false)
+    expect(isImpliedWorkflow(workflow('trace', []), null)).toBe(true)
+    expect(isImpliedWorkflow(workflow('trace', ['outer'], { model: 'sonnet' }), null)).toBe(false)
+  })
+
+  it('imply the card of the step in the level shown, and none in another level or invocation', () => {
+    expect(impliedCard(judge, workflow('trace', ['outer'], { model: 'sonnet' }))).toBe('judge')
+    expect(impliedCard(judge, workflow('flowchart', ['outer'], { model: 'sonnet' }))).toBe('judge')
+    expect(impliedCard(judge, workflow('trace', ['outer'], { model: 'opus' }))).toBeNull()
+    expect(impliedCard(judge, workflow('trace', []))).toBeNull()
+    expect(impliedCard(null, workflow('trace', []))).toBeNull()
+  })
+
+  it("imply the return card for what the level's own workflow returned", () => {
+    const returned: ShownStep = { location: { root: 'step', steps: ['outer'], path: ['output', 'score'] }, env: { model: 'sonnet' } }
+    // In its own level, what it returned; in its parent's, the workflow's step.
+    expect(impliedCard(returned, workflow('trace', ['outer'], { model: 'sonnet' }))).toBe('return')
+    expect(impliedCard(returned, workflow('trace', []))).toBe('outer')
+    expect(impliedCard({ ...returned, location: { ...returned.location, path: [] } }, workflow('trace', ['outer'], { model: 'sonnet' }))).toBeNull()
+    expect(impliedCard({ location: { root: 'step', steps: [], path: ['output'] }, env: {} }, workflow('trace', []))).toBe('return')
   })
 })

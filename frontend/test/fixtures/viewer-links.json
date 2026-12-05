@@ -1,0 +1,58 @@
+[
+  {
+    "name": "a step with keys that read as numbers or hold slashes",
+    "panel": { "steps": ["row_transform_discrepancy"], "params": { "task": "ai_rd_restricted_mlm/main", "run": "341894" } },
+    "address": "(/row_transform_discrepancy,run=\"341894\",task=\"ai_rd_restricted_mlm/main\")",
+    "fragment": "job=J&p=(/row_transform_discrepancy,run=%22341894%22,task=%22ai_rd_restricted_mlm/main%22)"
+  },
+  {
+    "name": "a field path, a built-in view, and a number key",
+    "panel": { "view": "invocation", "steps": ["outer", "judge"], "fieldPath": ["output", "transcript"], "params": { "model": "sonnet", "prompt": 3 } },
+    "address": "invocation(/outer/judge.output.transcript,model=sonnet,prompt=3)",
+    "fragment": "job=J&p=invocation(/outer/judge.output.transcript,model=sonnet,prompt=3)"
+  },
+  {
+    "name": "an entity at a step's field path, with a param of the entity's view",
+    "panel": { "steps": ["write_summary"], "fieldPath": ["output", "game"], "params": { "batch": "v17/f6c", "game": "game-01", "event": 346 } },
+    "address": "(/write_summary.output.game,batch=\"v17/f6c\",event=346,game=game-01)",
+    "fragment": "job=J&p=(/write_summary.output.game,batch=%22v17/f6c%22,event=346,game=game-01)"
+  },
+  {
+    "name": "an entity, a list index, and a structured param",
+    "panel": { "cid": "bafyreiabc", "fieldPath": ["messages", "2"], "params": { "selector": { "message": 31, "lines": [30, 30], "transcript": 0 } } },
+    "address": "(cid:bafyreiabc.messages[2],selector={\"lines\":[30,30],\"message\":31,\"transcript\":0})",
+    "fragment": "job=J&p=(cid:bafyreiabc.messages[2],selector={%22lines%22:[30,30],%22message%22:31,%22transcript%22:0})"
+  },
+  {
+    "name": "names that are not bare, and literals as strings",
+    "panel": { "steps": ["two words"], "fieldPath": ["a field"], "params": { "flag": "true", "empty": "", "yes": true, "none": null } },
+    "address": "(/\"two words\".\"a field\",empty=\"\",flag=\"true\",none=null,yes=true)",
+    "fragment": "job=J&p=(/%22two%20words%22.%22a%20field%22,empty=%22%22,flag=%22true%22,none=null,yes=true)"
+  },
+  {
+    "name": "a view of no location",
+    "panel": { "view": "experiment_readme", "hasLocation": false },
+    "address": "experiment_readme()",
+    "fragment": "job=J&p=experiment_readme()"
+  },
+  {
+    "name": "the code view, and text that is not ASCII",
+    "panel": { "view": "code", "steps": ["judge"], "params": { "label": "café & co" } },
+    "address": "code(/judge,label=\"café & co\")",
+    "fragment": "job=J&p=code(/judge,label=%22caf%C3%A9%20%26%20co%22)"
+  },
+  {
+    "name": "the trace of a mapped workflow, shown in the center",
+    "workflow": { "view": "trace", "steps": ["outer"], "params": { "model": "sonnet" } },
+    "workflowAddress": "trace(/outer,model=sonnet)",
+    "fragment": "job=J&w=trace(/outer,model=sonnet)"
+  },
+  {
+    "name": "the trace of the root workflow, beside a panel",
+    "workflow": { "view": "trace" },
+    "workflowAddress": "trace(/)",
+    "panel": { "steps": ["judge"] },
+    "address": "(/judge)",
+    "fragment": "job=J&w=trace(/)&p=(/judge)"
+  }
+]

@@ -261,3 +261,66 @@ async def test_a_transaction_cancelled_while_connecting_finishes_and_gives_the_c
         assert not entered
         pool = other.engine.pool
         assert (pool.checkedout(), pool.checkedin()) == (0, 1)  # type: ignore[attr-defined]
+
+
+# ---- the pool pings a connection only when it has been idle ----
+
+
+def one_connection(database: Database, **kwargs: Any) -> Database:
+    """A second ``Database`` on the fixture's schema whose pool holds one connection, so that
+    every transaction of a test gets the same connection unless the pool replaces it."""
+    return Database(
+        database.url, pg_schema=database.pg_schema, pool_size=1, max_overflow=0, **kwargs
+    )
+
+
+def count_pings(database: Database, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the pings that a ``Database``'s pool runs, in the returned list's one item."""
+    dialect = database.engine.sync_engine.dialect
+    do_ping = dialect.do_ping
+    count = [0]
+
+    def counted(dbapi_connection: Any) -> bool:
+        count[0] += 1
+        return do_ping(dbapi_connection)
+
+    monkeypatch.setattr(dialect, "do_ping", counted)
+    return count
+
+
+async def backend_pid(database: Database) -> int:
+    """Run one transaction, and give the ID of the Postgres session that served it."""
+    async with database.transaction() as tx:
+        return (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+
+
+async def terminate_backend(database: Database, session: int) -> None:
+    """End a Postgres session from the server's side, as a restart or a proxy does."""
+    async with database.transaction() as tx:
+        await tx.execute(text("SELECT pg_terminate_backend(:session)"), {"session": session})
+
+
+async def test_a_connection_used_a_moment_ago_is_not_pinged(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with one_connection(database) as pooled:
+        pings = count_pings(pooled, monkeypatch)
+        first = await backend_pid(pooled)
+        second = await backend_pid(pooled)
+    assert first == second
+    assert pings[0] == 0
+
+
+async def test_an_idle_connection_is_pinged_and_a_dead_one_is_replaced(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with one_connection(database, ping_after_idle_seconds=0.05) as pooled:
+        pings = count_pings(pooled, monkeypatch)
+        first = await backend_pid(pooled)
+        await anyio.sleep(0.1)
+        second = await backend_pid(pooled)
+        assert first == second and pings[0] == 1  # idle and alive: pinged, and kept
+        await terminate_backend(database, second)
+        await anyio.sleep(0.1)
+        third = await backend_pid(pooled)  # idle and dead: replaced, and no error
+    assert third != second

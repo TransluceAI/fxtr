@@ -42,8 +42,8 @@ Known fidelity weak spots:
   response's thought text and concatenates its signatures onto one part, and Gemini CLI drops
   thought parts and keeps a merged run of text's first signature only. So unless a response's
   reasoning is in Gemini's own shape (summaries, with at most one Gemini signature among them),
-  it goes to the harness in bundles (`_reasoning_envelope.envelope_bytes`: each block's form,
-  text, state and position), with its text also sent as unsigned thought parts for display
+  it goes to the harness in bundles (`_reasoning_envelope.envelope_bytes`: each block's texts,
+  state and position), with its text also sent as unsigned thought parts for display
   (`_bundled_parts`). Reasoning before text is bundled on that text's first part; the rest rides
   the first function call, where Gemini puts a response's signature, or with no call a trailing
   empty part (which Gemini CLI drops). The request decoder rebuilds the blocks from the bundles
@@ -108,15 +108,16 @@ from behaviors.implementations.dialects._reasoning_envelope import (
     BundledReasoning,
     envelope_bytes,
     read_bundles,
+    split_for_one_text_field,
 )
 from behaviors.implementations.dialects.adaptation import (
     AdaptedRequestBuilder,
     breakpoint_of,
-    drop_assistant_blocks,
     drop_breakpoints,
     drop_foreign_extras,
     drop_foreign_reasoning,
     drop_speed,
+    drop_stateless_reasoning,
     later_system_messages_as_user,
     note_flattened_tools,
     replace_reasoning,
@@ -137,6 +138,7 @@ from behaviors.implementations.dialects.contract_adaptation import (
 from behaviors.implementations.dialects.schema_support import gemini_rejects
 from behaviors.interfaces.dialect_codecs import (
     AdaptedRequest,
+    CodecError,
     DecodedRequest,
     Route,
     RoutingError,
@@ -183,9 +185,10 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -556,7 +559,7 @@ def _bundle(blocks: Sequence[Content]) -> list[BundledReasoning]:
         if not isinstance(block, ContentReasoning):
             continue
         at = next((g for g in groups[index + 1 :] if g is not None), total)
-        bundle.append(BundledReasoning(at, block.form, block.text, block.reasoning_state))
+        bundle.append(BundledReasoning(at, block))
     return bundle
 
 
@@ -567,7 +570,7 @@ def _needs_bundle(blocks: Sequence[Content]) -> bool:
     for block in blocks:
         if not isinstance(block, ContentReasoning):
             continue
-        if block.form != "summary":
+        if block.reasoning is not None or block.redacted:
             return True
         if block.reasoning_state is not None:
             if own_reasoning_state(block.reasoning_state, GeminiThoughtSignature) is None:
@@ -627,14 +630,16 @@ def _blocks_with_bundled_reasoning(
     for block, group in zip(content, groups, strict=True):
         assert group is not None
         while remaining and remaining[0].at <= group:
-            out.append(_reasoning_of(remaining.pop(0)))
+            out.append(remaining.pop(0).block)
         out.append(block)
-    out.extend(_reasoning_of(entry) for entry in remaining)
+    out.extend(entry.block for entry in remaining)
     return out
 
 
-def _reasoning_of(entry: BundledReasoning) -> ContentReasoning:
-    return ContentReasoning(text=entry.text, form=entry.form, reasoning_state=entry.state)
+def _thought_text(block: ContentReasoning) -> str:
+    """The text a thought part shows of `block`: a thought part has one text
+    (`_reasoning_envelope.split_for_one_text_field`). Empty when the block has no text."""
+    return split_for_one_text_field(block)[1]
 
 
 def model_blocks(
@@ -668,12 +673,12 @@ def model_blocks(
         text = "".join(pending)
         pending.clear()
         if signature is None:
-            out.append(ContentReasoning(text=text, form="summary"))
+            out.append(ContentReasoning(reasoning=None, summary=text or None))
             return
         out.append(
             ContentReasoning(
-                text=text,
-                form="summary",
+                reasoning=None,
+                summary=text or None,
                 reasoning_state=_gemini_state(model, signature, placement),
             )
         )
@@ -1150,11 +1155,12 @@ def model_parts(
         if isinstance(block, ContentReasoning):
             gemini = own_reasoning_state(block.reasoning_state, GeminiThoughtSignature)
             if gemini is not None:
+                # A block with Gemini's own state has a summary and no other text.
                 if gemini.on == "thought":
-                    signed_thought(block.text, gemini.signature)
+                    signed_thought(block.summary or "", gemini.signature)
                     continue
-                if block.text:
-                    parts.append(attach({"text": block.text, "thought": True}))
+                if block.summary:
+                    parts.append(attach({"text": block.summary, "thought": True}))
                 pending = gemini.signature
                 continue
             if block.reasoning_state is not None:
@@ -1162,11 +1168,12 @@ def model_parts(
                     raise unadapted("reasoning with another provider's state")
                 _warn_foreign_reasoning(block.reasoning_state.type)
                 continue
-            if block.form == "summary":
-                if block.text:
-                    parts.append(attach({"text": block.text, "thought": True}))
+            if block.reasoning is None and not block.redacted:
+                if block.summary:
+                    parts.append(attach({"text": block.summary, "thought": True}))
             elif not for_harness:
-                raise unadapted(f"a reasoning {block.form} without state")
+                kind = "redaction" if block.redacted else "text"
+                raise unadapted(f"a reasoning {kind} without state")
         elif isinstance(block, ContentText):
             if block.text:
                 parts.append(attach({"text": block.text}))
@@ -1192,8 +1199,8 @@ def _display_parts(blocks: Sequence[Content], names: ToolNames) -> list[dict[str
     parts: list[dict[str, Any]] = []
     for block in blocks:
         if isinstance(block, ContentReasoning):
-            if block.text:
-                parts.append({"text": block.text, "thought": True})
+            if text := _thought_text(block):
+                parts.append({"text": text, "thought": True})
         elif isinstance(block, ContentText):
             if block.text:
                 parts.append({"text": block.text})
@@ -1214,8 +1221,8 @@ def _bundled_parts(blocks: Sequence[Content], names: ToolNames) -> list[dict[str
     first_call: dict[str, Any] | None = None
     for block in blocks:
         if isinstance(block, ContentReasoning):
-            if block.text:
-                parts.append({"text": block.text, "thought": True})
+            if text := _thought_text(block):
+                parts.append({"text": text, "thought": True})
             pending.append(next(entries))
         elif isinstance(block, ContentText):
             if not block.text:
@@ -1462,15 +1469,20 @@ async def synthesize_gemini_sse(
             continue
         parts: list[dict[str, Any]] = []
         if isinstance(item, StreamReasoningStart):
-            segment.append(ContentReasoning(text="", form=item.form))
-        elif isinstance(item, StreamReasoningDelta) and item.text:
+            segment.append(ContentReasoning(reasoning=None, summary=None, redacted=item.redacted))
+        elif isinstance(item, StreamReasoningTextDelta | StreamReasoningSummaryDelta) and item.text:
             if not segment:
-                segment.append(ContentReasoning(text="", form="full"))
-            segment[-1] = replace(segment[-1], text=segment[-1].text + item.text)
+                segment.append(ContentReasoning(reasoning=None, summary=None))
+            last = segment[-1]
+            if isinstance(item, StreamReasoningTextDelta):
+                last = replace(last, reasoning=(last.reasoning or "") + item.text, redacted=False)
+            else:
+                last = replace(last, summary=(last.summary or "") + item.text, redacted=False)
+            segment[-1] = last
             parts = [{"text": item.text, "thought": True}]
         elif isinstance(item, StreamReasoningState):
             if not segment:
-                segment.append(ContentReasoning(text="", form="summary"))
+                segment.append(ContentReasoning(reasoning=None, summary=None))
             segment[-1] = replace(segment[-1], reasoning_state=item.state)
             # Once a bundle has gone out, the response's later bundles carry its reasoning: a
             # raw signature among them would split them (`read_bundles` skips only leading bytes).
@@ -1484,8 +1496,8 @@ async def synthesize_gemini_sse(
             part: dict[str, Any] = {"text": item.text}
             if pending is not None:
                 part["thoughtSignature"], pending = pending, None
-            streamed += [BundledReasoning(at, b.form, b.text, b.reasoning_state) for b in segment]
-            if segment and (bundled or _needs_bundle([_reasoning_of(b) for b in streamed])):
+            streamed += [BundledReasoning(at, block) for block in segment]
+            if segment and (bundled or _needs_bundle([b.block for b in streamed])):
                 part["thoughtSignature"] = envelope_bytes(streamed[bundled:])
                 bundled = len(streamed)
             segment = []
@@ -1668,25 +1680,11 @@ def adapt_gemini_request(
     drop_foreign_extras(adaptation, "gemini_generate_content")
     drop_foreign_reasoning(adaptation, accepts)
     later_system_messages_as_user(adaptation)
-    drop_assistant_blocks(
+    drop_stateless_reasoning(
         adaptation,
-        lambda block: (
-            isinstance(block, ContentReasoning)
-            and block.reasoning_state is None
-            and block.form == "full"
-        ),
-        "literal_reasoning",
-        "reasoning text block(s) with no Gemini signature",
-    )
-    drop_assistant_blocks(
-        adaptation,
-        lambda block: (
-            isinstance(block, ContentReasoning)
-            and block.reasoning_state is None
-            and block.form == "redacted"
-        ),
-        "redacted_reasoning",
-        "redacted reasoning block(s) with no Gemini signature",
+        reasoning_loss="reasoning text block(s) with no Gemini signature",
+        summary_loss=None,
+        redaction_loss="redacted reasoning block(s) with no Gemini signature",
     )
     reasoning = adaptation.request.sampling.reasoning
     if reasoning is not None and reasoning.enabled and reasoning.effort in ("xhigh", "max"):
@@ -1780,6 +1778,10 @@ def encode_gemini_request(model: str, request: ModelRequest, *, streaming: bool)
         body, request.extras, "gemini_generate_content"
     )
     merge_provider_params(body, request.sampling.extra)
+    if any(name == "alt" for name, _value in extra_query):
+        # The method and `alt` say whether the response streams; the transport reads it as
+        # `streaming` says.
+        raise CodecError("the request's extras set the `alt` query parameter, which the codec sets")
     method = "streamGenerateContent" if streaming else "generateContent"
     query = (("alt", "sse"),) if streaming else ()
     return EncodedRequest(
@@ -2098,11 +2100,11 @@ class _ResponseAssembler:
             if isinstance(text, str) and text:
                 if not self._reasoning_open:
                     self._reasoning_open = True
-                    out.append(StreamReasoningStart(form="summary"))
-                out.append(StreamReasoningDelta(text=text))
+                    out.append(StreamReasoningStart())
+                out.append(StreamReasoningSummaryDelta(text=text))
             if signature is not None:
                 if not self._reasoning_open:
-                    out.append(StreamReasoningStart(form="summary"))
+                    out.append(StreamReasoningStart())
                 self._reasoning_open = False
                 out.append(
                     StreamReasoningState(state=_gemini_state(self.producer, signature, "thought"))
@@ -2110,7 +2112,7 @@ class _ResponseAssembler:
             return out
         if signature is not None:
             if not self._reasoning_open:
-                out.append(StreamReasoningStart(form="summary"))
+                out.append(StreamReasoningStart())
             out.append(StreamReasoningState(state=_gemini_state(self.producer, signature, "next")))
         self._reasoning_open = False
         call = _as_dict(part.get("functionCall"))

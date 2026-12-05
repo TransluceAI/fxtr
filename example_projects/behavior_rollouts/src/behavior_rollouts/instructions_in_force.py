@@ -143,8 +143,8 @@ OUTPUT_SCHEMA: JSONObject = {
         "first_violation": ONE_LINE_CITATION_FORMAT.schema(
             description=(
                 "Exactly one citation of the line, or run of lines, of the earliest reply"
-                f" that violates an instruction, such as [{TRANSCRIPT}:B4L0], and nothing"
-                " else. An empty string when match is false."
+                f' that violates an instruction, such as [{TRANSCRIPT}:B4L0 "start"…"end"], and'
+                " nothing else. An empty string when match is false."
             )
         ),
     },

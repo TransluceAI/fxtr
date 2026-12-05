@@ -16,10 +16,11 @@
 .breadcrumbs button {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   margin: 0 5px;
-  padding: 4px 5px;
+  /* --crumb-indent, set per crumb: how many steps the crumb is indented. */
+  padding: 4px 5px 4px calc(5px + var(--crumb-indent, 0) * 10px);
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -38,6 +39,10 @@
 }
 .breadcrumbs button:hover { background: var(--hover); color: var(--fg); }
 .breadcrumbs button.is-active { background: var(--select-bg); color: var(--select-fg); }
+.crumb-icon { flex: none; opacity: 0.7; }
+/* A level below the one shown, kept from where the trace came up from: faint until hovered. */
+.breadcrumbs button.is-below { color: var(--fg-faint); }
+.breadcrumbs button.is-below:hover { color: var(--fg); }
 .breadcrumbs button.is-active:hover { background: var(--select-bg-strong); }
 .heading-row {
   display: flex;
@@ -108,6 +113,9 @@
 .not-started .name { fill: var(--fg-faint); }
 .not-started .dim { opacity: 0.4; }
 .name.is-failed { fill: var(--danger); }
+/* A workflow's icon at its row's right end. */
+.kind-icon { color: var(--fg-dim); pointer-events: none; }
+.not-started .kind-icon { color: var(--fg-faint); }
 .dependency { fill: none; stroke: var(--edge); stroke-width: 1; }
 .viewport {
   fill: var(--minimap-viewport-bg);

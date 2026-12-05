@@ -53,11 +53,12 @@
 .card.is-edge-to-edge .head,
 .card.is-edge-to-edge .table { border-radius: 0; }
 /* While its table's values float past the card's foot, the card continues into them: the bottom
-   corners they meet square (the left, and the right when they span the table), theirs round. */
-.card:has([data-values-open]) { border-bottom-left-radius: 0; }
-.card:has([data-values-open]) .table { border-bottom-left-radius: 0; }
-.card:has([data-values-open="full"]) { border-bottom-right-radius: 0; }
-.card:has([data-values-open="full"]) .table { border-bottom-right-radius: 0; }
+   corners they meet square (`data-values-open` names them, CardTable's `valuesCorners`), theirs
+   round. */
+.card:has([data-values-open~="left"]) { border-bottom-left-radius: 0; }
+.card:has([data-values-open~="left"]) .table { border-bottom-left-radius: 0; }
+.card:has([data-values-open~="right"]) { border-bottom-right-radius: 0; }
+.card:has([data-values-open~="right"]) .table { border-bottom-right-radius: 0; }
 .head {
   position: sticky;
   top: 0;
@@ -115,6 +116,8 @@
 .head-button:last-child { border-top-right-radius: 7px; }
 .head-button:hover { background: var(--hover); color: var(--fg); }
 .head-button.is-selected { background: var(--select-bg); color: var(--select-accent); }
+/* Nothing to open yet: faint, and no hover. */
+.head-button:disabled, .head-button:disabled:hover { background: transparent; color: var(--fg-faint); cursor: default; }
 
 /* The docs, then the args below them. */
 .section {

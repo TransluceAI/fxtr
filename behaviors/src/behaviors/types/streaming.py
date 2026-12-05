@@ -9,15 +9,15 @@ A stream carries no terminal event; the return of the generating call is the end
 
 The events follow the content-block types in ``behaviors.types.content``, so
 there is a single vocabulary rather than two related ones: text deltas; a
-reasoning block as its start (with its form), its text deltas and, once whole,
-its provider state; a tool call as its start and its input deltas.
+reasoning block as its start, the deltas of its reasoning and of its summary
+and, once whole, its provider state; a tool call as its start and its input
+deltas.
 """
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from behaviors.types.content import ReasoningForm
 from behaviors.types.failure import ModelCallFailure
 from behaviors.types.namespace import behaviors_type
 from behaviors.types.response import ModelResponse
@@ -38,35 +38,51 @@ class StreamTextDelta(TaggedDataclass, fxtr_type=behaviors_type("StreamTextDelta
 
 
 @dataclass(frozen=True)
-class StreamReasoningStart(TaggedDataclass, fxtr_type=behaviors_type("StreamReasoningStart.v1")):
+class StreamReasoningStart(TaggedDataclass, fxtr_type=behaviors_type("StreamReasoningStart.v2")):
     """The start of a reasoning block (see ContentReasoning).
 
     The block runs until the next start event, text delta or tool-use start, or the end of the
-    stream; its text arrives in `StreamReasoningDelta`s and its state, if any, in one
-    `StreamReasoningState`.
+    stream. Its reasoning arrives in `StreamReasoningTextDelta`s, its summary in
+    `StreamReasoningSummaryDelta`s, and its state, if any, in one `StreamReasoningState`.
 
     Attributes:
-        form: What the block's text is.
+        redacted: Whether the provider withheld the block's reasoning (see
+            `ContentReasoning.redacted`). A redacted block has no deltas.
     """
 
-    form: ReasoningForm
+    redacted: bool = False
     kind: Literal["reasoning_start"] = "reasoning_start"
 
 
 @dataclass(frozen=True)
-class StreamReasoningDelta(
-    TaggedDataclass,
-    # Provisional version bump: see behaviors/types/namespace.py.
-    fxtr_type=behaviors_type("StreamReasoningDelta.v2"),
+class StreamReasoningTextDelta(
+    TaggedDataclass, fxtr_type=behaviors_type("StreamReasoningTextDelta.v1")
 ):
-    """A fragment of the open reasoning block's text.
+    """A fragment of the open reasoning block's `reasoning`, the model's own reasoning.
+
+    A fragment of the provider's summary of the reasoning is a `StreamReasoningSummaryDelta`.
 
     Attributes:
-        text: The reasoning text fragment.
+        text: The fragment.
     """
 
     text: str
-    kind: Literal["reasoning_delta"] = "reasoning_delta"
+    kind: Literal["reasoning_text_delta"] = "reasoning_text_delta"
+
+
+@dataclass(frozen=True)
+class StreamReasoningSummaryDelta(
+    TaggedDataclass, fxtr_type=behaviors_type("StreamReasoningSummaryDelta.v1")
+):
+    """A fragment of the open reasoning block's `summary`, the provider's summary of the
+    reasoning.
+
+    Attributes:
+        text: The fragment.
+    """
+
+    text: str
+    kind: Literal["reasoning_summary_delta"] = "reasoning_summary_delta"
 
 
 @dataclass(frozen=True)
@@ -152,7 +168,8 @@ class StreamKeepalive(TaggedDataclass, fxtr_type=behaviors_type("StreamKeepalive
 StreamEvent = (
     StreamTextDelta
     | StreamReasoningStart
-    | StreamReasoningDelta
+    | StreamReasoningTextDelta
+    | StreamReasoningSummaryDelta
     | StreamReasoningState
     | StreamToolUseStart
     | StreamToolUseInputDelta

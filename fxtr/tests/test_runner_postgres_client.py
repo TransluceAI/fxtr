@@ -259,9 +259,13 @@ async def test_resume_continues_a_failed_job_at_this_process_pin(database: Datab
 
 
 async def test_resume_is_refused_while_the_job_runs_here(database: Database) -> None:
+    """The job's lease stays fresh while it runs, so a resume is refused. The project's stale
+    threshold is long: under the test projects' default, a heartbeat that a busy machine delays
+    lets the resume take the job over."""
     global GATE
     GATE = anyio.Event()
-    async with a_client(database, gated) as client:
+    project = a_project(database, stale_after=timedelta(seconds=30))
+    async with a_client(database, gated, project=project) as client:
         handle = await client.submit(gated, scalar(1))
         await wait_until_running(client, handle)
         with pytest.raises(ProjectClientError, match="is being run by"):

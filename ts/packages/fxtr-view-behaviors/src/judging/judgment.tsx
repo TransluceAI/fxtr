@@ -2,8 +2,9 @@
 // (entities.tsx): its kind, a status only when it failed (it has no answer), then a dim line with
 // a chip that opens its judge's conversation and how its attempts went. Under it, the answer is one tree, in the
 // order the output schema lists its fields, as Docent shows a judge's output: each field's key, then its value. A value (a yes or no, a number,
-// one of an enum's values) is blue; prose follows its key, each citation in it a quote-mark chip
-// that opens the cited entity at the lines it names; a field that is one citation is a chip that
+// one of an enum's values) is blue; prose follows its key, each citation in it a chip that shows
+// the cited message's number and previews the cited lines on hover, and opens the cited entity at
+// the lines it names; a field that is one citation is a chip that
 // names those lines; a map or a list is a group that opens and closes, its entries set in under a
 // rule. The judge conversation chip in the header opens how `judge` made the judgment in a pane of its own:
 // its whole conversation with the model and the arguments `judge` was given. The panel's `judgment_part` param
@@ -17,14 +18,18 @@ import {
   isDataMap, unwrap, useEntity, useEntityLinks,
   type DataMap, type DataValue, type EntityID, type EntityPanelProps, type EntityViewProps,
 } from "fxtr-view";
-import { countLabel } from "../entities";
+import { HoverCard } from "fxtr-view-kit";
+import { countLabel, labelledTranscripts } from "../entities";
+import { anchoredRange, citableLines } from "../messages";
 import { AttemptOutcome } from "./attempt_outcome";
+import { Collapsible, ExpandAllButtons, ExpandAllScope, useExpandAll } from "./collapsible";
 import { PartChip } from "./judge_arguments";
 import { UnsentBlocksWarning } from "./unsent_blocks";
 import { JUDGE_CONVERSATION_PARAMS, JUDGMENT_PART } from "./judgment_pane_params";
 import { JudgeConversationView, SchemaView, attemptsLine } from "./judgment_panes";
 import { outputSchemaOf, schemaAt, typeText } from "./output_schema";
-import type { MessageSelector } from "../selector";
+import { selectedAnchors, selectedLineKind, selectedLines, selectedTranscript, type MessageSelector } from "../selector";
+import { AGENT_RUN, TRANSCRIPT, type BehaviorData } from "../types";
 import { entityNameOf, judgmentOf, type AnswerField, type CitationData, type JudgmentData } from "./types";
 
 export { outputSchemaOf, schemaAt, typeText } from "./output_schema";
@@ -40,38 +45,122 @@ function samePath(a: readonly (string | number)[], b: readonly (string | number)
 
 /** The params a transcript or an agent run opens at for an address, as behaviors writes
  *  them (judging/agent_run_evidence.py): a line of a block (`B3L4`, or `T1B3L4` in an agent run's
- *  second transcript) or a run of lines (`B3L4-6`). Undefined for an address of another shape,
- *  which includes a block with no lines (`B3`) and a run written last line first. */
+ *  second transcript) or a run of lines (`B3L4-6`), or reasoning lines (`B3R0-2`, whose selector
+ *  has `line_kind: "R"`), with anchors after it when the address has
+ *  them (`B3L4 "start"…"end"`, or `B3L4 "text"`, whose anchors are both `text`). Undefined for an
+ *  address of another shape, which includes a block with no lines (`B3`) and a run written last
+ *  line first. */
 export function selectorOf(address: string): { selector: MessageSelector } | undefined {
-  const match = /^(?:T(\d+))?B(\d+)L(\d+)(?:-L?(\d+))?$/.exec(address);
+  const match = /^(?:T(\d+))?B(\d+)([LR])(\d+)(?:-\3?(\d+))?(?:\s*"([^"\n]*)"(?:\s*(?:…|\.\.\.)\s*"([^"\n]*)")?)?$/u.exec(address);
   if (match === null) return undefined;
-  const first = Number(match[3]);
-  const last = match[4] === undefined ? first : Number(match[4]);
+  const first = Number(match[4]);
+  const last = match[5] === undefined ? first : Number(match[5]);
   if (last < first) return undefined;
   const block: MessageSelector = match[1] === undefined ? { message: Number(match[2]) } : { transcript: Number(match[1]), message: Number(match[2]) };
-  return { selector: { ...block, lines: [first, last] } };
+  const anchors: readonly [string, string] | undefined = match[6] === undefined ? undefined : [match[6], match[7] ?? match[6]];
+  return { selector: { ...block, lines: [first, last], ...(match[3] === "R" ? { line_kind: "R" as const } : {}), ...(anchors === undefined ? {} : { anchors }) } };
 }
 
-/** The label of the block that the lines of an address are in: `T1B3` for `T1B3L4-6`. An address
+/** The label of the block that the lines of an address are in: `T1B3` for `T1B3L4-6`, for `T1B3R0` and for
+ *  `T1B3L4 "start"…"end"`. An address
  *  that names no lines is returned as it is. */
 export function blockOf(address: string): string {
-  return address.replace(/L\d+(?:-L?\d+)?$/, "");
+  return address.replace(/\s*".*$/su, "").replace(/(?:L\d+(?:-L?\d+)?|R\d+(?:-R?\d+)?)$/, "");
+}
+
+/** The longest address a chip in prose shows as it is, in code points. A longer one shows as a
+ *  quotation mark. */
+const MAX_ADDRESS_ON_CHIP = 12;
+
+/** What a citation chip in prose shows, or null for a quotation mark:
+ *  - For lines of a transcript (`selectorOf` reads the address), the number of the cited message,
+ *    such as `325`. In an agent run's transcript after the first, the transcript's label comes
+ *    first, such as `T1·325`. The number rises through the conversation, and two claims that cite
+ *    the same message show the same number.
+ *  - For another address with no space and at most `MAX_ADDRESS_ON_CHIP` code points, the
+ *    address itself, such as `e28` from a format of a project's own.
+ *  - Otherwise, and for a citation of a whole entity, null. */
+export function citationChipText(address: string | null): string | null {
+  if (address === null) return null;
+  const located = selectorOf(address);
+  if (located !== undefined) {
+    const { transcript, message } = located.selector;
+    return transcript === undefined || transcript === 0 ? String(message) : `T${transcript}·${message}`;
+  }
+  return Array.from(address).length <= MAX_ADDRESS_ON_CHIP && !/\s/u.test(address) ? address : null;
 }
 
 /** A citation as one chip, opening the cited entity in a pane of its own, at the cited lines when
  *  that is a transcript's (`selectorOf`, which its conversation view reads as a selector, scrolls
- *  to and highlights). With `quote`, as in prose, the chip is a quotation mark that names what it
- *  cites on hover; otherwise it names it (`transcript:B3L4`, or the entity's name alone). The chip
- *  is lit while what it opens is open. */
+ *  to and highlights). The chip is lit while what it opens is open.
+ *
+ *  With `quote`, as in prose, the chip shows `citationChipText`: the cited message's number, a short
+ *  address, or a quotation mark. A reader who hovers the chip sees the cited lines
+ *  (`CitedLinesCard`). Without
+ *  `quote`, the chip names what it cites (`transcript:B3L4`, or the entity's name alone). */
 export function CitationChip({ id, name, address, quote = false }: { id: EntityID; name: string | null; address: string | null; quote?: boolean }) {
   const links = useEntityLinks();
   const params = address === null ? undefined : selectorOf(address);
   const label = [name, address].filter((part) => part !== null).join(":");
+  if (!quote) {
+    return (
+      <button type="button" className={styles["cite"]} aria-pressed={links.isOpen(id, params)} title={`Open ${label}`} onClick={() => links.open(id, params)}>
+        {label}
+      </button>
+    );
+  }
+  const face = citationChipText(address);
   return (
-    <button type="button" className={styles[quote ? "quote" : "cite"]} aria-pressed={links.isOpen(id, params)} title={`Open ${label}`}
-      {...(quote ? { "aria-label": `Open ${label}` } : {})} onClick={() => links.open(id, params)}>
-      {quote ? <QuoteMark /> : label}
-    </button>
+    <HoverCard card={<CitedLinesCard id={id} label={label} selector={params?.selector ?? null} />}>
+      <button type="button" className={styles["quote"]} aria-pressed={links.isOpen(id, params)} aria-label={`Open ${label}`}
+        onClick={() => links.open(id, params)}>
+        {face ?? <QuoteMark />}
+      </button>
+    </HoverCard>
+  );
+}
+
+/** The most cited lines a citation's hover card shows. The card says how many more lines there
+ *  are. */
+const MAX_LINES_IN_CARD = 8;
+
+/** The hover card of a citation chip in prose. A reader sees the citation's entity name and
+ *  address, then the cited lines as the judge read them (`citableLines`, with the selector's line
+ *  kind). The role line says "reasoning" after the role when the lines are reasoning lines. The
+ *  anchored part of those lines is marked (`anchoredRange`).
+ *
+ *  The card shows lines only for a transcript or an agent run's transcript. For any other entity,
+ *  or an address that names no lines, the card shows the entity name and address alone. */
+function CitedLinesCard({ id, label, selector }: { id: EntityID; label: string; selector: MessageSelector | null }) {
+  const result = useEntity(id);
+  const head = <div className={styles["citedLabel"]}>{label}</div>;
+  if (selector === null) return head;
+  if (result.status === "loading") return <>{head}<div className={shared["muted"]}>Loading…</div></>;
+  if (result.status === "error") return head;
+  const data = result.value as BehaviorData;
+  const messages = data.$type === TRANSCRIPT ? data.messages
+    : data.$type === AGENT_RUN ? labelledTranscripts(data)[selectedTranscript(selector)]?.messages : undefined;
+  const message = messages?.[selector.message];
+  const picked = selectedLines(selector);
+  if (message === undefined || picked === null) return head;
+  const kind = selectedLineKind(selector);
+  const lines = citableLines(message.content, kind);
+  const anchors = selectedAnchors(selector);
+  const [first, last] = picked;
+  const shown = Math.min(last, lines.length - 1, first + MAX_LINES_IN_CARD - 1);
+  const rows: ReactNode[] = [];
+  for (let number = first; number <= shown; number++) {
+    const line = lines[number]!;
+    const [from, to] = anchors === null ? [0, line.length] : anchoredRange(line, number, picked, anchors);
+    rows.push(<div key={number}>{line.slice(0, from)}<mark className={shared["picked"]}>{line.slice(from, to)}</mark>{line.slice(to)}</div>);
+  }
+  return (
+    <>
+      {head}
+      <div className={styles["citedRole"]}>{kind === "R" ? `${message.role} · reasoning` : message.role}</div>
+      <div className={styles["citedLines"]}>{rows}</div>
+      {last > shown && <div className={shared["muted"]}>{countLabel(last - shown, "more line")}</div>}
+    </>
   );
 }
 
@@ -95,7 +184,8 @@ export function indexOfCodePoint(text: string, offset: number): number {
 }
 
 /** A string of the answer as prose, inline, its line breaks kept, each citation in it a chip that
- *  opens what it cites (a quotation mark with `quote`). */
+ *  opens what it cites. With `quote`, each chip shows `citationChipText` and previews what it cites
+ *  on hover. */
 export function CitedText({ text, citations, judgment, quote = false }: { text: string; citations: readonly CitationData[]; judgment: JudgmentData; quote?: boolean }) {
   const ordered = [...citations].sort((a, b) => a.start_in_field - b.start_in_field);
   const pieces: ReactNode[] = [];
@@ -215,17 +305,18 @@ function FieldKey({ label, path, schema }: { label: string; path: readonly (stri
   const holds = own === undefined ? null : typeText(own);
   const parentDescription = typeof parent?.["description"] === "string" ? parent["description"] : null;
   if (description === null && holds === null && parentDescription === null) return <span className={styles["fieldKey"]}>{label}</span>;
-  const key = keyOf(path);
+  const card = (
+    <>
+      <span className={styles["hoverName"]}>{keyOf(path)}</span>
+      {description !== null && <span className={styles["hoverLine"]}>{description}</span>}
+      {holds !== null && <span className={styles["hoverType"]}>{holds}</span>}
+      {parentDescription !== null && <span className={styles["hoverParent"]}><code>{keyOf(objectPath)}</code>: {parentDescription}</span>}
+    </>
+  );
   return (
-    <span className={styles["fieldKey"]} data-described="" tabIndex={0}>
-      {label}
-      <span className={styles["hoverCard"]} role="tooltip">
-        <span className={styles["hoverName"]}>{key}</span>
-        {description !== null && <span>{description}</span>}
-        {holds !== null && <span className={styles["hoverType"]}>{holds}</span>}
-        {parentDescription !== null && <span className={styles["hoverParent"]}><code>{keyOf(objectPath)}</code>: {parentDescription}</span>}
-      </span>
-    </span>
+    <HoverCard card={card}>
+      <span className={styles["fieldKey"]} data-described="" tabIndex={0}>{label}</span>
+    </HoverCard>
   );
 }
 
@@ -248,7 +339,7 @@ function LeafValue({ path, value, judgment, schema }: { path: readonly (string |
 function Chevron() {
   return (
     <svg className={styles["chevron"]} width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-      <path d="M6 3l5 5-5 5" />
+      <path d="M5.5 3l5 5-5 5" />
     </svg>
   );
 }
@@ -273,14 +364,15 @@ function AnswerEntry({ label, path, value, judgment, schema }: {
     : (value as readonly DataValue[]).map((item, index) => [`[${index}]`, index, item]);
   if (entries.length === 0) return <div className={styles["entry"]}>{key} <span className={styles["literal"]}>{map ? "{}" : "[]"}</span></div>;
   return (
-    <details className={styles["group"]} open={path.length < 2}>
-      <summary>
+    <Collapsible className={styles["group"]} initiallyOpen={path.length < 2} summary={(
+      <>
         <Chevron />{key} <span className={styles["size"]}>{map ? `{${countLabel(entries.length, "field")}}` : `[${countLabel(entries.length, "item")}]`}</span>
-      </summary>
+      </>
+    )}>
       <div className={styles["children"]}>
         {entries.map(([name, part, item]) => <AnswerEntry key={name} label={name} path={[...path, part]} value={item} judgment={judgment} schema={schema} />)}
       </div>
-    </details>
+    </Collapsible>
   );
 }
 
@@ -369,20 +461,33 @@ function JudgmentHeader({ judgment, id }: { judgment: JudgmentData; id: EntityID
   );
 }
 
+/** Whether the answer's tree has a group: a field that holds a map or a list with entries. */
+function hasGroup(output: DataMap): boolean {
+  return Object.values(output).some((value) => (isDataMap(value) ? Object.keys(value).length > 0 : Array.isArray(value) && value.length > 0));
+}
+
 /** The answer as one tree, its fields in the order the output schema lists them. */
 function AnswerTree({ judgment, output }: { judgment: JudgmentData; output: DataMap }) {
   const schema = useMemo(() => outputSchemaOf(judgment), [judgment]);
+  const [all, changeAll] = useExpandAll();
   return (
-    <section className={`${shared["exchange"]} ${styles["tree"]}`} aria-label="Answer">
-      {schemaOrdered(output, schema, []).map(([name, value]) => (
-        <AnswerEntry key={name} label={name} path={[name]} value={value} judgment={judgment} schema={schema} />
-      ))}
-    </section>
+    <ExpandAllScope value={all}>
+      <section className={`${shared["exchange"]} ${styles["tree"]}`} aria-label="Answer">
+        <div className={styles["sectionHeading"]}>
+          <h3 className={shared["turn-number"]}>Answer</h3>
+          {hasGroup(output) && <ExpandAllButtons onChange={changeAll} />}
+        </div>
+        {schemaOrdered(output, schema, []).map(([name, value]) => (
+          <AnswerEntry key={name} label={name} path={[name]} value={value} judgment={judgment} schema={schema} />
+        ))}
+      </section>
+    </ExpandAllScope>
   );
 }
 
 /** The judgment as its panel draws it: its header, then its answer as a tree; or, when it failed,
- *  what came of the last attempt. */
+ *  what came of the last attempt. When the tree has groups, expand all and collapse all beside
+ *  the Answer heading open or close all of them. */
 export function JudgmentDetail({ judgment, id }: { judgment: JudgmentData; id?: EntityID }) {
   const last = judgment.attempts.at(-1);
   return (
@@ -437,7 +542,11 @@ function UnreadableJudgment() {
  *  it runs out (`Judgment · match false · overall good`). The values' ranges are in its tooltip.
  *  An answer with no values shows the start of its prose. */
 export function JudgmentInlineLink({ id }: EntityViewProps) {
-  const judgment = judgmentOf(unwrap(useEntity(id)));
+  return <JudgmentLine judgment={judgmentOf(unwrap(useEntity(id)))} />;
+}
+
+/** A judgment in one line, as its inline link writes it, given its data as `judgmentOf` reads it. */
+export function JudgmentLine({ judgment }: { judgment: JudgmentData | null }) {
   if (judgment === null) return <span>Judgment · earlier format</span>;
   if (judgment.output === null) return <span>Judgment · failed</span>;
   const fields = answerFields(judgment);

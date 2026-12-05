@@ -33,7 +33,7 @@ from postgres_testing import (
     start_step,
     take,
 )
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 
 from fxtr.entity_defns.array import Array, ArrayType
@@ -1321,3 +1321,441 @@ async def test_a_hard_cancel_evicts_and_another_job_takes_over_its_step(
     # Job A's request is not bound: nothing of it runs to take the result. It is on offer, and
     # the next job attempt of A takes it when it replays the root.
     assert await step_status_of(database, job_a, "shared") == Ready(produced_by(taken.attempt.id))
+
+
+# ---- starting the step attempts at many keys ----
+
+
+async def start_steps(
+    database: Database, job_id: JobID, keys: list[str]
+) -> dict[str, StartedStep | None]:
+    """Start the job's step requests at many keys under its active job attempt, in one
+    transaction."""
+    job_attempt = await active(database, job_id)
+    async with database.transaction() as tx:
+        started = await execution.start_step_attempts(tx, job_attempt, keys)
+    await assert_policy_agrees(database, job_id)
+    return started
+
+
+async def test_a_group_of_keys_starts_what_the_keys_start_one_at_a_time(
+    database: Database,
+) -> None:
+    """Two jobs make the same requests. One starts its keys in one call, and the other starts
+    them one at a time. Both get an attempt at every key, for the same step and request."""
+    keys = [f"k{index}" for index in range(5)]
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database)
+    for index, key in enumerate(keys):
+        await request(database, job_a, attempt_a, f"a/{key}", await a_request(database, index))
+        await request(database, job_b, attempt_b, f"b/{key}", await a_request(database, index))
+    together = await start_steps(database, job_a, [f"a/{key}" for key in keys])
+    alone = {f"b/{key}": await start_step(database, job_b, f"b/{key}") for key in keys}
+    assert list(together) == [f"a/{key}" for key in keys]
+    for key in keys:
+        grouped, single = together[f"a/{key}"], alone[f"b/{key}"]
+        assert grouped is not None and single is not None
+        assert grouped.attempt.state == single.attempt.state == "running"
+        assert grouped.attempt.cache_key == f"a/{key}"
+        assert grouped.attempt.request == single.attempt.request
+        assert (grouped.step_name, grouped.overwrote) == (single.step_name, single.overwrote)
+        assert await step_status_of(database, job_a, f"a/{key}") == Pending(grouped.attempt.id)
+    assert len(await all_step_attempts(database)) == 2 * len(keys)
+
+
+async def test_a_key_with_nothing_to_start_does_not_stop_the_other_keys(
+    database: Database,
+) -> None:
+    """A group holds a key that another job took, a key that the job never requested, and a key
+    that this job attempt failed at. Each of them starts nothing, and the other keys start."""
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database)
+    shared = await a_request(database, 1)
+    await request(database, job_a, attempt_a, "taken", shared)
+    await request(database, job_b, attempt_b, "taken", shared)
+    for index, key in enumerate(["failed", "free-1", "free-2"]):
+        await request(database, job_b, attempt_b, key, await a_request(database, 10 + index))
+    theirs = await start_step(database, job_a, "taken")
+    failed = await start_step(database, job_b, "failed")
+    assert theirs is not None and failed is not None
+    await set_attempt_state(database, failed.attempt.id, "failed")
+    started = await start_steps(
+        database, job_b, ["free-2", "taken", "never-requested", "failed", "free-1", "free-1"]
+    )
+    assert {key for key, value in started.items() if value is None} == {
+        "taken",
+        "never-requested",
+        "failed",
+    }
+    assert started["free-1"] is not None and started["free-2"] is not None
+    # The refused keys leave no attempt behind: A's, B's failed one, and B's two new ones.
+    assert len(await all_step_attempts(database)) == 4
+    assert await step_status_of(database, job_b, "taken") == Pending(theirs.attempt.id)
+
+
+async def test_a_group_takes_over_a_dead_attempt_and_overwrites_a_conflict(
+    database: Database,
+) -> None:
+    """A group may hold keys whose cache entries exist already. A key whose attempt was
+    abandoned is taken over, and a key with a different request's result is overwritten when
+    the job attempt overwrites cache conflicts."""
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database, overwrite_cache_conflicts=True)
+    equal, different = await a_request(database, 1), await a_request(database, 2)
+    await request(database, job_a, attempt_a, "dead", equal)
+    await request(database, job_a, attempt_a, "done", equal)
+    dead = await start_step(database, job_a, "dead")
+    done = await start_step(database, job_a, "done")
+    assert dead is not None and done is not None
+    await set_attempt_state(database, dead.attempt.id, "abandoned")
+    await complete(database, done.attempt.id, 5)
+    await request(database, job_b, attempt_b, "dead", equal)
+    await request(database, job_b, attempt_b, "done", different)
+    await request(database, job_b, attempt_b, "free", different)
+    started = await start_steps(database, job_b, ["dead", "done", "free"])
+    assert all(value is not None for value in started.values())
+    assert started["done"] is not None and started["done"].overwrote == produced_by(done.attempt.id)
+    assert started["dead"] is not None and started["dead"].overwrote is None
+    async with database.transaction() as tx:
+        entries = await execution.get_cache_entries(tx, ["dead", "done", "free"])
+    for key, entry in entries.items():
+        value = started[key]
+        assert value is not None and entry.attempt_id == value.attempt.id
+
+
+async def test_a_grouped_start_and_an_adoption_at_the_same_keys_do_not_deadlock(
+    database: Database,
+) -> None:
+    """A grouped start and an adoption both write at a free key and at a key that has a cache
+    entry. The adoption takes its keys in key order, as ``adopt_cache`` does. The grouped start
+    must take its keys in the same order. If it takes the key with an entry first, each waits
+    for a key that the other has, and Postgres ends one of them with a deadlock error."""
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database)
+    req = await a_request(database, 1)
+    # A step result to adopt, and a key whose cache entry has an abandoned attempt.
+    await request(database, job_a, attempt_a, "source", req)
+    await request(database, job_a, attempt_a, "b_dead", req)
+    source = await start_step(database, job_a, "source")
+    dead = await start_step(database, job_a, "b_dead")
+    assert source is not None and dead is not None
+    await complete(database, source.attempt.id, 5)
+    await set_attempt_state(database, dead.attempt.id, "abandoned")
+    async with database.transaction() as tx:
+        step_result = await ledger.get_step_result(tx, produced_by(source.attempt.id))
+    # The other job is due to start at both keys: "a_free" sorts before "b_dead".
+    await request(database, job_b, attempt_b, "a_free", req)
+    await request(database, job_b, attempt_b, "b_dead", req)
+    job_attempt = await active(database, job_b)
+    started: list[dict[str, StartedStep | None]] = []
+    done = anyio.Event()
+
+    async def start_both() -> None:
+        async with database.transaction() as tx:
+            started.append(
+                await execution.start_step_attempts(tx, job_attempt, ["a_free", "b_dead"])
+            )
+        done.set()
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tasks:
+            async with database.transaction() as adoption:
+                assert await execution.adopt_step_result(adoption, "a_free", step_result) == (
+                    "adopted"
+                )
+                tasks.start_soon(start_both)
+                await anyio.sleep(0.3)
+                assert not done.is_set()  # the grouped start waits for the adoption
+                assert await execution.adopt_step_result(adoption, "b_dead", step_result) == (
+                    "adopted"
+                )
+            await done.wait()
+    # The adoption committed first, so both keys offer the adopted result, and nothing started.
+    assert started == [{"a_free": None, "b_dead": None}]
+    async with database.transaction() as tx:
+        entries = await execution.get_cache_entries(tx, ["a_free", "b_dead"])
+    assert {entry.step_result_id for entry in entries.values()} == {step_result.id}
+
+
+async def test_a_key_that_another_transaction_takes_first_is_refused_and_the_others_start(
+    database: Database,
+) -> None:
+    """A grouped start finds two keys free. Another transaction takes one of them before the
+    grouped start writes, and commits. The grouped start starts nothing at that key, and
+    starts the other key."""
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database)
+    req = await a_request(database, 1)
+    await request(database, job_a, attempt_a, "b_contested", req)
+    await request(database, job_b, attempt_b, "a_free", req)
+    await request(database, job_b, attempt_b, "b_contested", req)
+    attempt_of_a, attempt_of_b = await active(database, job_a), await active(database, job_b)
+    started: list[dict[str, StartedStep | None]] = []
+    took: dict[str, StartedStep | None] = {}
+    done = anyio.Event()
+
+    async def start_both() -> None:
+        async with database.transaction() as tx:
+            started.append(
+                await execution.start_step_attempts(tx, attempt_of_b, ["a_free", "b_contested"])
+            )
+        done.set()
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tasks:
+            async with database.transaction() as first:
+                took = await execution.start_step_attempts(first, attempt_of_a, ["b_contested"])
+                assert took["b_contested"] is not None
+                tasks.start_soon(start_both)
+                await anyio.sleep(0.3)
+                assert not done.is_set()  # the grouped start waits for the key
+            await done.wait()
+    (result,) = started
+    started_free, taken_first = result["a_free"], took["b_contested"]
+    assert started_free is not None and taken_first is not None
+    assert result["b_contested"] is None
+    async with database.transaction() as tx:
+        entries = await execution.get_cache_entries(tx, ["a_free", "b_contested"])
+        assert entries["a_free"].attempt_id == started_free.attempt.id
+        assert entries["b_contested"].attempt_id == taken_first.attempt.id
+        # The attempt row of the refused key was given back.
+        rows = await tx.execute(
+            select(attempts_table.c.id).where(attempts_table.c.cache_key == "b_contested")
+        )
+        assert len(rows.all()) == 1
+
+
+async def test_a_group_starts_nothing_under_a_job_attempt_that_is_no_longer_active(
+    database: Database,
+) -> None:
+    job_id, attempt_id = await running_root(database)
+    for index, key in enumerate(["k1", "k2"]):
+        await request(database, job_id, attempt_id, key, await a_request(database, index))
+    job_attempt = await active(database, job_id)
+    await cancel(database, job_id, hard=True)
+    async with database.transaction() as tx:
+        started = await execution.start_step_attempts(tx, job_attempt, ["k1", "k2"])
+    assert started == {"k1": None, "k2": None}
+    assert await all_step_attempts(database) == []
+
+
+async def test_two_jobs_that_start_the_same_keys_do_not_wait_for_each_other(
+    database: Database,
+) -> None:
+    """Two jobs start the same free keys at the same moment, and each lists the keys in the
+    opposite order. Each transaction takes the cache entries in key order, so neither waits for
+    an entry that the other holds while it holds one that the other wants. Each key starts in
+    exactly one of the two jobs."""
+    keys = [f"k{index:02}" for index in range(40)]
+    job_a, attempt_a = await running_root(database)
+    job_b, attempt_b = await running_root(database)
+    req = await a_request(database, 1)
+    for attempt_id in (attempt_a, attempt_b):
+        async with database.transaction() as tx:
+            act = await execution.guard(tx, attempt_id)
+            for key in keys:
+                await ledger.record_step_request(tx, act, key, req, "s")
+    results: dict[str, dict[str, StartedStep | None]] = {}
+
+    async def start(name: str, job_id: JobID, ordered: list[str]) -> None:
+        job_attempt = await active(database, job_id)
+        async with database.transaction() as tx:
+            results[name] = await execution.start_step_attempts(tx, job_attempt, ordered)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(start, "a", job_a, keys)
+            tasks.start_soon(start, "b", job_b, keys[::-1])
+    for key in keys:
+        assert (results["a"][key] is None) != (results["b"][key] is None)
+    assert len(await all_step_attempts(database)) == len(keys)
+
+
+async def test_a_group_of_free_keys_starts_in_a_fixed_number_of_statements(
+    database: Database,
+) -> None:
+    """A group of free keys makes the same number of statements whatever its size."""
+
+    async def statements_to_start(count: int) -> int:
+        job_id, attempt_id = await running_root(database)
+        keys = [f"{job_id}/{index}" for index in range(count)]
+        req = await a_request(database, 1)
+        async with database.transaction() as tx:
+            act = await execution.guard(tx, attempt_id)
+            for key in keys:
+                await ledger.record_step_request(tx, act, key, req, "s")
+        job_attempt = await active(database, job_id)
+        seen: list[str] = []
+
+        def count_statement(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+            seen.append(statement)
+
+        async with database.transaction() as tx:
+            event.listen(database.engine.sync_engine, "before_cursor_execute", count_statement)
+            try:
+                started = await execution.start_step_attempts(tx, job_attempt, keys)
+            finally:
+                event.remove(database.engine.sync_engine, "before_cursor_execute", count_statement)
+        assert all(value is not None for value in started.values())
+        return len(seen)
+
+    one = await statements_to_start(1)
+    assert await statements_to_start(30) == one
+    assert one <= 8
+
+
+# ---- completing many step attempts ----
+
+
+async def a_job_with_running_steps(
+    database: Database, count: int
+) -> tuple[JobID, list[StartedStep]]:
+    """A job with ``count`` running step attempts, each at a key of the job's own."""
+    job_id, attempt_id = await running_root(database)
+    keys = [f"{job_id}/k{index}" for index in range(count)]
+    req = await a_request(database, 1)
+    async with database.transaction() as tx:
+        act = await execution.guard(tx, attempt_id)
+        for key in keys:
+            await ledger.record_step_request(tx, act, key, req, "s")
+    started = await start_steps(database, job_id, keys)
+    return job_id, [value for value in started.values() if value is not None]
+
+
+async def complete_together(
+    database: Database, results: dict[AttemptID, int]
+) -> dict[AttemptID, Any]:
+    """Complete the step attempts with scalar results in one call of ``complete_step_attempts``.
+    Returns the stored result of each attempt that was running."""
+    entities = PostgresEntityStorage(database)
+    refs = {
+        attempt_id: await entities.store(Array.scalar(value, int))
+        for attempt_id, value in results.items()
+    }
+    await entities.flush()
+    async with database.transaction() as tx:
+        completed = await execution.complete_step_attempts(tx, refs)
+    return {attempt_id: refs[attempt_id] for attempt_id in completed}
+
+
+async def test_a_group_of_attempts_completes_what_the_attempts_complete_one_at_a_time(
+    database: Database,
+) -> None:
+    """One job completes its step attempts in one group, and another completes them one at a
+    time. Both leave every attempt completed, a step result for each, and each cache entry on
+    its step result."""
+    job_a, group = await a_job_with_running_steps(database, 4)
+    job_b, attempt_b = await running_root(database)
+    singles: list[StartedStep] = []
+    for index in range(4):
+        await request(database, job_b, attempt_b, f"b{index}", await a_request(database, 2))
+        single = await start_step(database, job_b, f"b{index}")
+        assert single is not None
+        singles.append(single)
+        await complete(database, single.attempt.id, index)
+    completed = await complete_together(
+        database, {each.attempt.id: index for index, each in enumerate(group)}
+    )
+    assert set(completed) == {each.attempt.id for each in group}
+    async with database.transaction() as tx:
+        for each in [*group, *singles]:
+            record = await execution.get_attempt(tx, each.attempt.id)
+            assert record.state == "completed" and record.result is not None
+            assert each.attempt.cache_key is not None
+            entry = await execution.get_cache_entry(tx, each.attempt.cache_key)
+            assert entry is not None and entry.attempt_id is None
+            assert entry.step_result_id == produced_by(each.attempt.id)
+        for each in group:
+            record = await execution.get_attempt(tx, each.attempt.id)
+            assert record.result is not None
+            assert record.result.entity_id == completed[each.attempt.id].entity_id
+    await assert_policy_agrees(database, job_a)
+
+
+async def test_an_attempt_that_someone_else_closed_drops_out_of_the_group(
+    database: Database,
+) -> None:
+    """``complete_step_attempts`` leaves out an attempt that is not running, and an attempt that
+    does not exist. The other attempts of the group complete."""
+    _, (closed, first, second) = await a_job_with_running_steps(database, 3)
+    await set_attempt_state(database, closed.attempt.id, "abandoned")
+    unknown = AttemptID(str(uuid.uuid4()))
+    completed = await complete_together(
+        database, {closed.attempt.id: 1, first.attempt.id: 2, unknown: 3, second.attempt.id: 4}
+    )
+    assert set(completed) == {first.attempt.id, second.attempt.id}
+    async with database.transaction() as tx:
+        assert (await execution.get_attempt(tx, closed.attempt.id)).state == "abandoned"
+        assert (await execution.get_attempt(tx, first.attempt.id)).state == "completed"
+        assert (await execution.get_attempt(tx, second.attempt.id)).state == "completed"
+
+
+async def test_two_attempts_with_an_equal_result_complete_in_one_group(database: Database) -> None:
+    _, (first, second) = await a_job_with_running_steps(database, 2)
+    completed = await complete_together(database, {first.attempt.id: 7, second.attempt.id: 7})
+    assert completed[first.attempt.id].entity_id == completed[second.attempt.id].entity_id
+    async with database.transaction() as tx:
+        for each in (first, second):
+            record = await execution.get_attempt(tx, each.attempt.id)
+            assert record.state == "completed"
+            assert record.result is not None
+            assert record.result.entity_id == completed[each.attempt.id].entity_id
+
+
+async def test_a_group_of_attempts_completes_in_a_fixed_number_of_statements(
+    database: Database,
+) -> None:
+    """A group of step attempts makes the same number of statements whatever its size."""
+
+    async def statements_to_complete(count: int) -> int:
+        _, started = await a_job_with_running_steps(database, count)
+        entities = PostgresEntityStorage(database)
+        ref = await entities.store(Array.scalar(1, int))
+        await entities.flush()
+        seen: list[str] = []
+
+        def count_statement(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+            seen.append(statement)
+
+        async with database.transaction() as tx:
+            event.listen(database.engine.sync_engine, "before_cursor_execute", count_statement)
+            try:
+                completed = await execution.complete_step_attempts(
+                    tx, {each.attempt.id: ref for each in started}
+                )
+            finally:
+                event.remove(database.engine.sync_engine, "before_cursor_execute", count_statement)
+        assert len(completed) == count
+        return len(seen)
+
+    assert await statements_to_complete(2) == await statements_to_complete(30)
+    assert await statements_to_complete(30) <= 7
+
+
+@pytest.mark.parametrize("count", [1, 5])
+async def test_a_completion_finds_its_cache_entries_by_cache_key(
+    database: Database, count: int
+) -> None:
+    """Every statement that a completion runs on ``step_cache`` has a condition on the cache
+    key, which is the table's primary key. ``step_cache`` has no other index, so a statement
+    without that condition reads every cache entry of the project."""
+    _, started = await a_job_with_running_steps(database, count)
+    entities = PostgresEntityStorage(database)
+    ref = await entities.store(Array.scalar(1, int))
+    await entities.flush()
+    seen: list[str] = []
+
+    def keep_statement(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        seen.append(statement)
+
+    async with database.transaction() as tx:
+        event.listen(database.engine.sync_engine, "before_cursor_execute", keep_statement)
+        try:
+            await execution.complete_step_attempts(tx, {each.attempt.id: ref for each in started})
+        finally:
+            event.remove(database.engine.sync_engine, "before_cursor_execute", keep_statement)
+    on_step_cache = [statement for statement in seen if "step_cache" in statement]
+    assert on_step_cache
+    for statement in on_step_cache:
+        conditions = statement.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+        assert "step_cache.cache_key" in conditions, statement

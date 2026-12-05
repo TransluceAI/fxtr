@@ -1,14 +1,15 @@
 ---
 name: behaviors
-description: Call language models from fxtr experiments with the behaviors Python library, covering one-shot requests and judge steps, multi-turn chat rollouts, scripted, model-simulated, or custom users and tool policies, retries and failures, streaming, checkpoints, and storing conversations. Use whenever a fxtr experiment calls a model or holds a conversation, or when extending behaviors' model adapters or policies.
+description: Call language models from fxtr experiments with the behaviors Python library, covering one-shot requests and judge steps, multi-turn chat rollouts, scripted, model-simulated, or custom users and tool policies, retries and failures, streaming, checkpoints, and storing conversations, and running code in containers on Docker, Modal, or AWS. Use whenever a fxtr experiment calls a model, holds a conversation, or needs a container or sandbox to run code in, or when extending behaviors' model adapters or policies.
 ---
 
 # behaviors
 
 behaviors is a Python library for calling language models from fxtr experiments: provider
 adapters, conversation sessions, context policies that play users and tools, retries and failure
-recording, and conversation records stored as fxtr entities. Use these pieces when they fit the
-experiment, rather than building another chat loop or transcript format.
+recording, and conversation records stored as fxtr entities. It also starts containers to run
+code in, on the user's Docker daemon, on Modal, or on AWS. Use these pieces when they fit the
+experiment, rather than building another chat loop, transcript format, or container wrapper.
 
 The pages below are its documentation. Read the ones a task needs before writing code.
 
@@ -22,7 +23,9 @@ The pages below are its documentation. Read the ones a task needs before writing
 | What each provider's dialect carries, adaptation losses and refusing them, structured output (`response_format`, strict tools, tool output schemas), refusals and other stops, codecs | [Dialects and adaptation](../../../docs/behaviors/guides/dialects-and-adaptation.mdx) |
 | Rollout statuses and `max_turns`, failures, retries, streaming | [Rollout outcomes and retries](../../../docs/behaviors/guides/rollout-outcomes.mdx) |
 | Messages and content, stored records, transcripts, conversations in the viewer, checkpoints | [Conversation records and checkpoints](../../../docs/behaviors/guides/conversation-records.mdx) |
-| Run Docent readings, or convert records for Docent | [Docent readings](../../../docs/behaviors/guides/docent-readings.mdx) |
+| Judge a record of your own type, such as a session read from logs, and write a line citation format for it | [Judging your own types](../../../docs/behaviors/guides/judging-your-own-types.mdx) |
+| Convert records for Docent | [Converting to Docent](../../../docs/behaviors/guides/conversation-records.mdx#converting-to-docent) |
+| Start containers (one, or several that talk to each other) on the user's Docker daemon, on Modal, or on AWS (EC2), run code in them and move files, allow internet access, set lifetimes | [Running code in containers](../../../docs/behaviors/guides/sandboxes.mdx) |
 | Choose a layer; imports, adapters (including Gemini and OpenRouter) and their options, model providers, sampling, reasoning and speed settings, requests and responses | [API overview](../../../docs/behaviors/reference/api.mdx) |
 | Steps, workflows, arrays, launching jobs, and the step cache | the adjacent [fxtr skill](../fxtr/SKILL.md) |
 
@@ -47,6 +50,18 @@ The pages below are its documentation. Read the ones a task needs before writing
     `TextEntity` inputs.
 - **Shape model experiments as the guide does**: one step per conversation; fxtr replicas for
   repeated samples; and separate steps for transcripts, judging, and aggregating judgments.
+- **Judge the type you have.** A judge reads any entity. When the evidence is a record of the
+  project's own, such as a session read from logs, define a type for it, and judge the entity
+  itself with a prompt-text function you write. Don't convert the record to an `AgentRun` or a
+  `Transcript` only to judge it. Use those types for conversations already in that form, such as
+  rollouts behaviors ran. Read
+  [Judging your own types](../../../docs/behaviors/guides/judging-your-own-types.mdx) first.
+- **Cite lines of your own type with a line citation format of your own**, modeled on
+  `AGENT_RUN_LINE_CITATION_FORMAT` and named after the type, such as
+  `AGENT_SESSION_LINE_CITATION_FORMAT`. Keep its `B<n>L<n>` labels, so the viewer opens your
+  type's view at the cited lines.
+  [Judging your own types](../../../docs/behaviors/guides/judging-your-own-types.mdx#a-line-citation-format-for-your-type)
+  shows how to write one.
 - **Judge with behaviors' `judge`**, from `behaviors.judging.judge`, which returns a `Judgment`.
   Write its output schema with a `behaviors.judging.schemas` function (`binary_schema`,
   `continuous_schema`, `categorical_schema`, `structured_schema`). Each starts with a
@@ -67,3 +82,9 @@ The pages below are its documentation. Read the ones a task needs before writing
   its field with `schema(description=...)` and is passed to `judge` in `custom_formats` (lines in
   a discussion, a whole message in a field that points at one). See
   [Citations](../../../docs/behaviors/reference/api.mdx#citations).
+- **Say where a new citation format's addresses open.** When you define a `CustomFormat` whose
+  addresses name places in an entity, give it `viewer_params`, so links that `fxtr jobs link`
+  makes open the viewer at that place rather than at the whole entity. Define a project's format
+  at the top level of a module that `[tool.fxtr] modules` lists. A library's format goes in the
+  `fxtr.citation_formats` entry points instead. See the `custom_formats` entry in
+  [the API reference](../../../docs/behaviors/reference/api.mdx).

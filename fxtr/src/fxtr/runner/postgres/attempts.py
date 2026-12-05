@@ -44,8 +44,10 @@ cheap, which is what lets a synchronous ``emit_<kind>`` fail the attempt on a de
 Who ends an attempt is exactly the parties inside its task: the evaluator (completed, interrupted,
 or failed on a node the body depended on), the recorder (failed, on a refused emission or a
 database error), the runs (failed, from the verification check or the body's own exception), and
-the attempt's own task (abandoned, if nothing ended it first). Nothing outside that task touches an
-attempt in memory.
+the attempt's own task (abandoned, if nothing ended it first). Nothing outside that task touches a
+workflow attempt in memory. A step attempt has one party outside its task: the runner's completion
+worker, which ends the attempt when it has recorded the attempt's result
+(:meth:`StepAttempt.finish_completion`).
 
 *Closing* the attempt, :meth:`Attempt.close`, is a separate, asynchronous, idempotent write of its
 outcome to the ledger as the row's terminal state
@@ -107,7 +109,7 @@ from fxtr.runner.assembly import VerificationPhase, Verifier
 from fxtr.runner.nodes import Node, NodeIdentity
 from fxtr.runner.postgres import execution
 from fxtr.runner.postgres.database import Database
-from fxtr.runner.postgres.entities import PostgresEntityStorage
+from fxtr.runner.postgres.entities import PostgresEntityStorage, flush_entity_stores
 from fxtr.runner.postgres.execution import StaleAttemptError
 from fxtr.runner.postgres.ledger import InvocationRecord, SpawnRecord
 from fxtr.runner.postgres.logs import record_logs
@@ -707,9 +709,10 @@ class StepAttempt:
     alone, and deletes the attempt's row in the transaction that records the result. An attempt
     that fails or is abandoned keeps its last preview.
 
-    The lifecycle is :class:`Attempt`'s: the attempt ends once (:meth:`complete` records the
-    result and ends it ``completed`` in one go; :meth:`fail` and :meth:`abandon` end it
-    synchronously) and its outcome is closed by :meth:`close`, which the attempt's task calls
+    The lifecycle is :class:`Attempt`'s: the attempt ends once (:meth:`complete` has the result
+    recorded and the attempt ended ``completed``, with no checkpoint between the two;
+    :meth:`fail` and :meth:`abandon` end it synchronously) and its outcome is closed by
+    :meth:`close`, which the attempt's task calls
     last.
 
     Attributes:
@@ -722,6 +725,14 @@ class StepAttempt:
         _database: The runner's database, for the completing/closing and flush transactions.
         _on_change: Called when the attempt has ended, so the runner can revisit what is still
             live.
+        _queue_completion: Hands the attempt and its result to the runner, which writes the
+            completion together with the other attempts of the job that finish at the same
+            moment, and then calls :meth:`finish_completion`. With ``None``, the attempt writes
+            its completion alone (:meth:`close_as_completed`).
+        _completing: Whether the runner holds this attempt's result and has not yet said what
+            became of the result.
+        _completion_written: Set by :meth:`finish_completion`.
+        _completion_error: Why the runner could not write the completion, or ``None``.
         _log_buffer: The log lines not yet written, in order. Drained by the flush task under no
             ``await`` so a concurrent :meth:`add_log` cannot lose or reorder a line.
         _preview: The latest preview not yet written, or ``None``: a value, or a function the
@@ -751,8 +762,12 @@ class StepAttempt:
     entities: PostgresEntityStorage
     _database: Database
     _on_change: Callable[[StepAttempt], None]
+    _queue_completion: Callable[[StepAttempt, BoundID[Array[Any]]], bool] | None = None
     outcome: Outcome | None = dataclasses.field(default=None, init=False)
     _closed: bool = dataclasses.field(default=False, init=False)
+    _completing: bool = dataclasses.field(default=False, init=False)
+    _completion_written: anyio.Event = dataclasses.field(default_factory=anyio.Event, init=False)
+    _completion_error: Exception | None = dataclasses.field(default=None, init=False)
     _ended: anyio.Event = dataclasses.field(default_factory=anyio.Event, init=False)
     _log_buffer: list[str] = dataclasses.field(default_factory=list, init=False)
     _preview: PreviewSource | None = dataclasses.field(default=None, init=False)
@@ -891,19 +906,32 @@ class StepAttempt:
         return True
 
     async def complete(self, result: Array[Any]) -> None:
-        """Store the result, then record it and close the attempt as completed in one transaction;
-        then end it ``completed``, closed, with no checkpoint between the commit and the ending
-        (a task cancelled during the write rolls it back and ends the attempt ``abandoned``
-        instead). A no-op if the attempt has ended (a stale report); a second call racing the
-        first would find the row closed and change nothing, so no other guard is needed.
+        """Store the result, and have it recorded and the attempt closed as completed. The
+        attempt then ends ``completed``, closed, with no checkpoint between the commit and the
+        ending. A no-op if the attempt has ended (a stale report). Call this method once for an
+        attempt: with a runner, a second call that races the first hands the result in again.
 
-        The result's entities are written in a transaction of their own first, so the completing
-        transaction, which holds the job attempt's row (the lock every step of the job takes),
-        writes only the ledger's rows (and deletes the attempt's preview, if its body published
-        any). Entities are content-addressed and never deleted, so one
-        written for a completion that then rolls back is only unreferenced. They cannot be written
-        in the completing transaction ahead of the row instead: two steps with an equal result
-        would each wait for the other's entity row while one holds the job attempt's."""
+        The completion is written in one of three ways:
+
+        - With a runner, this method hands the result to the runner and waits. The runner writes
+          the completion together with the other attempts of the job that finish at the same
+          moment (:func:`close_group_as_completed`), and then ends this attempt
+          (:meth:`finish_completion`). If this task is cancelled while it waits, the runner
+          still writes the completion, and the attempt ends ``completed``. The work is done, so
+          the result is kept. The attempt's task waits for that before it closes the attempt
+          (:attr:`completing`).
+        - With a runner that is stopping and takes no more results, this method writes the
+          completion alone (:meth:`close_as_completed`), shielded from cancellation. The work is
+          done, so the result is kept. If that write raises, the attempt has not ended, and the
+          attempt's task abandons it.
+        - With no runner, the attempt writes its completion alone
+          (:meth:`close_as_completed`). A task cancelled during that write rolls it back and ends
+          the attempt ``abandoned``.
+
+        Raises:
+            Exception: What the write of the completion raised, with no runner, or with a
+                runner whose second try at the write also failed. The attempt has not ended.
+        """
         if self.ended:
             return
         # The result takes the preview's place: the one still waiting is not written, and the
@@ -911,18 +939,110 @@ class StepAttempt:
         self._preview = None
         await self._finalize_flush()
         ref = await self.entities.store(result)
-        try:
-            await self.entities.flush()
-            async with self._database.transaction() as tx:
-                active = await execution.guard_step(tx, self.id, ending=True)
-                await execution.complete_step(tx, active, ref)
-                if self._preview_seq > 0:
-                    await delete_preview(tx, active.id)
-        except StaleAttemptError as exc:
-            self.mark_closed(exc)  # closed by someone else: the result is not recorded
+        if self._queue_completion is None:
+            try:
+                await self.close_as_completed(ref)
+            except StaleAttemptError as exc:
+                self.mark_closed(exc)  # closed by someone else: the result is not recorded
+                return
+            self._closed = True
+            self.end(Completed(ref))
             return
+        self._completing = True
+        if self._queue_completion(self, ref):
+            await self._completion_written.wait()
+            if self._completion_error is not None:
+                raise self._completion_error
+            return
+        # The runner is stopping, and its completion worker has ended. The work is done, so
+        # this task records the result itself. The shield keeps the cancellation that waits for
+        # this task from undoing the write.
+        self._completing = False
+        with anyio.CancelScope(shield=True):
+            try:
+                await self.close_as_completed(ref)
+            except StaleAttemptError as exc:
+                self.mark_closed(exc)  # closed by someone else: the result is not recorded
+                return
+            except Exception:
+                # The attempt has not ended, so the attempt's task abandons it.
+                logger.warning(
+                    "Could not record the result of step attempt %s while the runner stopped",
+                    self.id,
+                    exc_info=True,
+                )
+                return
         self._closed = True
         self.end(Completed(ref))
+
+    @property
+    def completing(self) -> bool:
+        """Whether the runner holds this attempt's result and has not yet said what became of
+        the result. While this is true, do not abandon the attempt: wait for
+        :meth:`wait_completion_written`."""
+        return self._completing
+
+    def finish_completion(
+        self, result: BoundID[Array[Any]], error: Exception | None = None
+    ) -> None:
+        """Take the runner's word on the completion that :meth:`complete` handed in.
+
+        - With no error, the completion is recorded. The attempt ends ``completed``, closed.
+        - With a ``StaleAttemptError``, someone else closed the attempt. The attempt ends
+          ``abandoned``, closed, and the result is not recorded.
+        - With any other error, the completion was not written. The attempt has not ended, and
+          :meth:`complete` raises the error.
+
+        Args:
+            result: The result array that :meth:`complete` handed in.
+            error: Why the completion was not recorded, or ``None`` if it was.
+        """
+        self._completing = False
+        if error is None:
+            self._closed = True
+            self.end(Completed(result))
+        elif isinstance(error, StaleAttemptError):
+            self.mark_closed(error)
+        else:
+            self._completion_error = error
+        self._completion_written.set()
+
+    async def wait_completion_written(self) -> None:
+        """Wait until the runner has said what became of the completion
+        (:meth:`finish_completion`)."""
+        await self._completion_written.wait()
+
+    @property
+    def has_published_preview(self) -> bool:
+        """Whether the body published a preview, so the attempt may have a preview row."""
+        return self._preview_seq > 0
+
+    async def close_as_completed(self, result: BoundID[Array[Any]]) -> None:
+        """Close this attempt in the ledger as completed, alone: flush its entities, then record
+        the result and close the attempt's row as completed in one transaction. This method does
+        not end the attempt. The caller does that: :meth:`complete`, or the runner through
+        :meth:`finish_completion`.
+
+        The result's entities are written in a transaction of their own first, so the completing
+        transaction, which holds the job attempt's row (the lock every step of the job takes),
+        writes only the ledger's rows (and deletes the attempt's preview, if its body published
+        any). Entities are content-addressed and never deleted, so one
+        written for a completion that then rolls back is only unreferenced. They cannot be written
+        in the completing transaction ahead of the row instead: two steps with an equal result
+        would each wait for the other's entity row while one holds the job attempt's.
+
+        Args:
+            result: The result array, stored in :attr:`entities`.
+
+        Raises:
+            StaleAttemptError: If someone else closed the attempt. The result is not recorded.
+        """
+        await self.entities.flush()
+        async with self._database.transaction() as tx:
+            active = await execution.guard_step(tx, self.id, ending=True)
+            await execution.complete_step(tx, active, result)
+            if self.has_published_preview:
+                await delete_preview(tx, active.id)
 
     def fail(self, error: AttemptError) -> None:
         """End the attempt as failed: what the step raised. A no-op if it has ended already."""
@@ -976,6 +1096,45 @@ class StepAttempt:
         await self._ended.wait()
 
 
+async def close_group_as_completed(
+    database: Database, completions: Sequence[tuple[StepAttempt, BoundID[Array[Any]]]]
+) -> list[StaleAttemptError | None]:
+    """Close a group of step attempts of one job in the ledger as completed, in two transactions.
+
+    1. The first transaction writes the entities of every result with one insert.
+    2. The second transaction records every result and closes every attempt's row as completed.
+       It takes the job attempt's row once for all of them.
+
+    The entities are in a transaction of their own for the reason that
+    :meth:`StepAttempt.close_as_completed` gives. This function does not end the attempts:
+    the caller does that with :meth:`StepAttempt.finish_completion`.
+
+    Args:
+        database: The runner's database.
+        completions: Each attempt with its result array, stored in the attempt's ``entities``.
+
+    Returns:
+        For each attempt, in order: ``None`` if its completion is recorded, or the
+        :class:`~fxtr.runner.postgres.execution.StaleAttemptError` to raise in its task if someone
+        else closed it. A stale attempt does not change what the others get.
+    """
+    async with database.transaction() as tx:
+        await flush_entity_stores(tx, [attempt.entities for attempt, _ in completions])
+    async with database.transaction() as tx:
+        completed = await execution.complete_step_attempts(
+            tx, {attempt.id: result for attempt, result in completions}
+        )
+        for attempt, _ in completions:
+            if attempt.id in completed and attempt.has_published_preview:
+                await delete_preview(tx, attempt.id)
+    return [
+        None
+        if attempt.id in completed
+        else StaleAttemptError(f"Attempt {attempt.id} is not running")
+        for attempt, _ in completions
+    ]
+
+
 __all__ = [
     "Abandoned",
     "Attempt",
@@ -991,4 +1150,5 @@ __all__ = [
     "Request",
     "Return",
     "StepAttempt",
+    "close_group_as_completed",
 ]

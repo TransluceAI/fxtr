@@ -1,5 +1,9 @@
 [dependency-groups]
 dev = [
+    # behaviors.rollouts.agents.ec2: boto3's type stubs (for pyright) and the CloudFormation linter
+    # its template tests run.
+    "boto3-stubs-lite[cloudformation,ec2,ecr,iam,s3,service-quotas,ssm,sts]>=1.37",
+    "cfn-lint>=1",
     "pre-commit>=4.3.0",
     "pyright>=1.1.411",
     "pytest>=9.1.1",
@@ -53,8 +57,13 @@ pythonpath = [
     "fxtr/tests", "example_projects/basic_project/src", "example_projects",
     "example_projects/behavior_rollouts/src", "example_projects/joke_eval/src",
 ]
+# behaviors/pyproject.toml declares the same opt-in markers for runs from behaviors/; a run from the
+# root reads only this table, so they are repeated here.
 markers = [
     "llm_integration: calls live LLM providers; requires API keys and explicit opt-in",
+    "docker_integration: spins up real local Docker containers; opt in with `pytest -m docker_integration`",
+    "modal_integration: creates real Modal VM sandboxes (needs a Modal token and bills the workspace); opt in with `pytest -m modal_integration`",
+    "ec2_integration: leases real EC2 instances (needs an installation and AWS credentials, and bills the account); opt in with `pytest -m ec2_integration`",
     "timeout_seconds(n): let a test that is slow by design run n seconds instead of the default 10",
 ]
-addopts = '-m "not llm_integration"'
+addopts = '-m "not llm_integration and not docker_integration and not modal_integration and not ec2_integration"'

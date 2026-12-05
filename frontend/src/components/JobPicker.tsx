@@ -5,12 +5,13 @@ import { toast } from 'sonner'
 import { fetchJobPage, fetchJobWorkflows } from '../api/graphql'
 import { fetchJobCommits, fetchStarred, setStarred, type Starred } from '../api/jobs'
 import { useQuery } from '../api/browse'
+import { hasPrimaryModifier } from '../lib/keyboard'
 import { formatRelative, formatTime } from '../lib/time'
 import { useStableCallback } from '../lib/store'
 import type { JobSummary } from '../types'
 import { cx } from '../lib/cx'
 import { JobCommitsView } from './JobCommitsView'
-import { JobPreview } from './JobPreview'
+import { JobPreview, previewIsCached } from './JobPreview'
 import { JobRow } from './JobRow'
 import { JobSearch } from './JobSearch'
 import { useJobSummaries, useNearbyJobIds } from './jobPickerQueries'
@@ -32,6 +33,9 @@ const VIEW_KEY = 'fxtr-job-picker-view'
  *  picker the preview closes, in ms. */
 export const PREVIEW_DELAY = 300
 const PREVIEW_CLOSE_DELAY = 300
+/** How long the pointer rests on another row, while the preview is open, before the preview moves
+ *  to that row, in ms. A row whose preview is cached gets it at once. */
+export const PREVIEW_SWITCH_DELAY = 120
 /** The narrowest window that shows the preview beside the list. */
 const PREVIEW_MIN_WIDTH = 1080
 
@@ -39,16 +43,17 @@ const PREVIEW_MIN_WIDTH = 1080
  * The current job's name, opening the job picker: the jobs in one of three tabs, by the commit each
  * ran at (where the backend reads the project's git repository), newest first, or starred (newest
  * star first). A click (or Enter) on a job switches to it. Resting the pointer on a job opens a
- * preview of it beside the list, which then follows the pointer from row to row until the
- * pointer leaves the picker; the arrow keys (or j and k) stepping from job to job open and move it
- * too. A window narrower than PREVIEW_MIN_WIDTH shows no preview. Opening the picker refreshes
+ * preview of it beside the list. The preview then moves to each row that the pointer rests on
+ * briefly (at once for a row whose preview is cached), until the pointer leaves the picker. The
+ * arrow keys (or j and k) step from job to job, and open and move the preview at once. A window narrower than PREVIEW_MIN_WIDTH shows no preview. Opening the picker refreshes
  * the history and the summaries it needs; the commit list reads only rows in or near its viewport.
  *
- * A backend without the commit view (a hosted viewer) has no commit tab, and one without starred
- * jobs no stars and no starred tab.
+ * A backend without the commit view (no git repository, or a hub reader who may not learn it) has
+ * no commit tab, and one without starred jobs (a hub's) no stars and no starred tab.
  */
 export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   const [query, setQuery] = useState('')
   const [needle, setNeedle] = useState('')
   const [wanted, setWanted] = useState<View>(() => {
@@ -62,14 +67,27 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
   /** Whether the preview beside the list is shown. */
   const [pane, setPane] = useState(false)
   const [previewId, setPreviewId] = useState<string | null>(null)
-  const previewJob = useCallback((id: string) => {
+  const showPreview = useCallback((id: string) => {
     setPreviewId(id)
     setPane(true)
   }, [])
-  const hover = useHoverPreview(pane ? previewId : null, previewJob, () => setPane(false))
   const selected = jobs.find((job) => job.id === selectedId) ?? null
   const now = useMinute()
   const [list, setList] = useState<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+        event.key.toLowerCase() !== 'j' || !hasPrimaryModifier(event)) return
+      const button = trigger.current
+      // A modal dialog hides the picker and owns the keyboard while it is open.
+      if (!button || button.closest('[aria-hidden="true"], [inert]')) return
+      event.preventDefault()
+      if (!open && !event.repeat) button.click()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open])
 
   useEffect(() => {
     const timer = setTimeout(() => setNeedle(query.trim().toLowerCase()), 150)
@@ -103,6 +121,13 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
   const summaries = useMemo(() => view === 'recent'
     ? new Map(recent.items.map((job) => [job.id, job]))
     : read.summaries, [view, read.summaries, recent.items])
+  /** Whether a job's preview can show at once: the picker has the job's summary, and `useQuery`
+   *  keeps the job's prepared flowchart (`previewIsCached`). */
+  const previewCached = (id: string) => {
+    const summary = summaries.get(id)
+    return summary !== undefined && previewIsCached(summary)
+  }
+  const hover = useHoverPreview(pane ? previewId : null, showPreview, () => setPane(false), previewCached)
 
   const choose = useStableCallback((id: string) => {
     onSelect(id, summaries.get(id))
@@ -148,7 +173,7 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
     const next = rows[at === -1 ? (by > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, at + by))]
     next.focus({ preventScroll: true })
     next.scrollIntoView({ block: 'nearest' })
-    previewJob(next.dataset.jobId!)
+    hover.showNow(next.dataset.jobId!)
   }
   /** Whether a newer job of the shown job's workflow exists: read afresh each time the picker
    *  opens, so a job launched since counts too. */
@@ -176,7 +201,7 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
       }}
     >
       <Popover.Trigger asChild>
-        <button className={styles.trigger} aria-label="Choose job" title={selected ? `${selected.workflowName} · ${selected.id} · ${formatTime(selected.createdAt)}${older ? ' · a newer job of this workflow exists' : ''}` : undefined}>
+        <button ref={trigger} className={styles.trigger} aria-label="Choose job" title={selected ? `${selected.workflowName} · ${selected.id} · ${formatTime(selected.createdAt)}${older ? ' · a newer job of this workflow exists' : ''}` : undefined}>
           <span className={styles.name}>
             <span className={styles.nameText}>{selected ? selected.workflowName : 'No job'}</span>
             {older && (
@@ -239,7 +264,7 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
                   currentId={selectedId}
                   previewId={previewId}
                   now={now}
-                  onPreview={previewJob}
+                  onPreview={hover.showNow}
                   onOpen={choose}
                   onStar={onStar}
                   onRename={onRename}
@@ -255,7 +280,7 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
                   currentId={selectedId}
                   previewId={previewId}
                   now={now}
-                  onPreview={previewJob}
+                  onPreview={hover.showNow}
                   onOpen={choose}
                   onStar={onStar}
                   onRename={onRename}
@@ -263,7 +288,7 @@ export function JobPicker({ jobs, selectedId, onSelect, onOpenStep }: Props) {
               ) : wanted === 'commits' && history.loading && history.value === undefined && !history.error ? (
                 <div className={styles.none}>Loading…</div>
               ) : (
-                <RecentJobs recent={recent} starred={stars.starred} currentId={selectedId} previewId={previewId} now={now} onPreview={previewJob} onOpen={choose} onStar={onStar} onRename={onRename} />
+                <RecentJobs recent={recent} starred={stars.starred} currentId={selectedId} previewId={previewId} now={now} onPreview={hover.showNow} onOpen={choose} onStar={onStar} onRename={onRename} />
               )}
               </div>
             </div>
@@ -437,28 +462,50 @@ function useStarred(open: boolean) {
 }
 
 /**
- * The preview's pointer handling, given the job the preview shows, or null while it is hidden. With the preview hidden, the pointer resting on a row for
- * PREVIEW_DELAY opens it; while it is shown, it follows the pointer onto each row at once. The
- * pointer leaving the picker hides it, after PREVIEW_CLOSE_DELAY so overshooting an edge does not.
- * Only real movement counts: rows scrolling under a still pointer (as the arrow keys scroll the
- * list) leave the preview with the keys.
+ * The preview's pointer handling.
+ *
+ * While the preview is hidden, it opens when the pointer rests on a row for PREVIEW_DELAY. While it
+ * is shown, it moves to another row when the pointer rests on that row for PREVIEW_SWITCH_DELAY.
+ * Thus a pointer that crosses rows starts no read for them. If a row's preview is cached, the
+ * preview moves to it at once, and starts a read that refreshes it. The preview stops that read
+ * when it moves on. The pointer leaving the picker hides the preview after
+ * PREVIEW_CLOSE_DELAY, so a pointer that overshoots an edge does not hide it. Only real movement
+ * counts: rows that scroll under a still pointer (as the arrow keys scroll the list) leave the
+ * preview with the keys.
+ *
+ * Args:
+ *   shown: The job that the preview shows, or null while the preview is hidden.
+ *   show: Shows the preview of a job.
+ *   hide: Hides the preview.
+ *   cached: Tells whether the preview of a job can show at once.
+ *
+ * Returns:
+ *   The pointer handlers for the picker and its list, `reset` for when the picker opens or
+ *   closes, and `showNow`. `showNow` shows the preview of a job at once (for a key), and stops
+ *   the preview that the pointer waits to show, so the pointer does not replace it later.
+ *   `showNow` keeps its identity while `show` keeps its identity.
  */
-function useHoverPreview(shown: string | null, show: (id: string) => void, hide: () => void) {
-  const opening = useRef<{ id: string; timer: number } | null>(null)
+function useHoverPreview(shown: string | null, show: (id: string) => void, hide: () => void, cached: (id: string) => boolean) {
+  /** The row that the preview opens on, or moves to, when the timer ends. */
+  const pending = useRef<{ id: string; timer: number } | null>(null)
   const closing = useRef<number | null>(null)
   const last = useRef<{ x: number; y: number } | null>(null)
-  const cancelOpening = () => {
-    if (opening.current) window.clearTimeout(opening.current.timer)
-    opening.current = null
-  }
+  const cancel = useCallback(() => {
+    if (pending.current) window.clearTimeout(pending.current.timer)
+    pending.current = null
+  }, [])
+  const showNow = useCallback((id: string) => {
+    cancel()
+    show(id)
+  }, [cancel, show])
   const cancelClosing = () => {
     if (closing.current !== null) window.clearTimeout(closing.current)
     closing.current = null
   }
   useEffect(() => () => {
-    cancelOpening()
+    cancel()
     cancelClosing()
-  }, [])
+  }, [cancel])
   return {
     move: (event: React.PointerEvent) => {
       if (event.pointerType === 'touch') return
@@ -466,28 +513,27 @@ function useHoverPreview(shown: string | null, show: (id: string) => void, hide:
       last.current = { x: event.clientX, y: event.clientY }
       // Anything but a job (a commit's line, the gaps) leaves the preview as it is.
       const id = (event.target as HTMLElement).closest<HTMLElement>('[data-job-id]')?.dataset.jobId
-      if (id === undefined) {
-        cancelOpening()
+      if (id === undefined || id === shown) {
+        cancel()
         return
       }
-      if (shown !== null) {
-        cancelOpening()
-        if (shown !== id) show(id)
+      if (shown !== null && cached(id)) {
+        showNow(id)
         return
       }
-      if (opening.current?.id === id) return
-      cancelOpening()
-      opening.current = {
+      if (pending.current?.id === id) return
+      cancel()
+      pending.current = {
         id,
         timer: window.setTimeout(() => {
-          opening.current = null
+          pending.current = null
           show(id)
-        }, PREVIEW_DELAY),
+        }, shown === null ? PREVIEW_DELAY : PREVIEW_SWITCH_DELAY),
       }
     },
     enter: cancelClosing,
     leave: () => {
-      cancelOpening()
+      cancel()
       cancelClosing()
       last.current = null
       closing.current = window.setTimeout(() => {
@@ -496,10 +542,11 @@ function useHoverPreview(shown: string | null, show: (id: string) => void, hide:
       }, PREVIEW_CLOSE_DELAY)
     },
     reset: () => {
-      cancelOpening()
+      cancel()
       cancelClosing()
       last.current = null
     },
+    showNow,
   }
 }
 

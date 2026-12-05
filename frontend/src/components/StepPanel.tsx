@@ -176,7 +176,8 @@ export function StepPanel({ jobId, step, inputs = NO_INPUTS, path, view = { kind
   view?: NodeView
   /** The view its address names, for the value at `path`: a renderer only for the whole value. */
   valueView?: ValueView
-  /** What the renderer shown declares, bound. */
+  /** What the renderer shown declares, bound; with `path`, the params an entity at the path is
+   *  opened at (a selector). */
   params?: ViewParams
 }) {
   const rowSlice = useRowSlice(step)
@@ -195,7 +196,7 @@ export function StepPanel({ jobId, step, inputs = NO_INPUTS, path, view = { kind
   if (path !== undefined)
     return (
       <StepBody jobId={jobId} step={step} shown={OUTPUT_VIEW}
-        output={(source) => <PathOutput step={step} source={source} slice={rowSlice} path={path} />} />
+        output={(source) => <PathOutput step={step} source={source} slice={rowSlice} path={path} params={params} />} />
     )
   if (view.kind === 'invocation') return <OneInvocation step={step} inputs={inputs} />
   return (
@@ -314,7 +315,7 @@ function InputValue({ source, slice }: { source: StepDoc; slice: Readonly<Record
     params: rowKeys(source, row),
   })
   return (
-    <LinkBase base={nodeBase(nodeLocation(levelPath, source.name))}>
+    <LinkBase base={nodeBase(levelPath, source)}>
       <PathOutput step={source} source={output} slice={slice} path={NO_PATH} inline rowLink={rowTarget} />
     </LinkBase>
   )
@@ -334,13 +335,15 @@ function rowKeys(step: StepDoc, row: TableRow): Record<string, KeyValue> {
  * entity is shown through the entity's panel, any other as a data tree. `inline`: within a body
  * that scrolls itself, rather than as one.
  */
-function PathOutput({ step, source, slice, path, inline = false, rowLink }: {
+function PathOutput({ step, source, slice, path, inline = false, rowLink, params }: {
   step: StepDoc
   source: OutputSource
   slice: Readonly<Record<string, KeyValue>>
   path: readonly string[]
   inline?: boolean
   rowLink?: (row: TableRow) => LinkTarget
+  /** The params an entity at the path is opened at (a selector). */
+  params?: ViewParams
 }) {
   const { levelPath } = useLevelState()
   const missing = useContext(PathMissingContext)
@@ -358,7 +361,7 @@ function PathOutput({ step, source, slice, path, inline = false, rowLink }: {
     // from the panel's value), so they are placed on the node instead.
     if (path.length === 1)
       return (
-        <LinkBase base={nodeBase(nodeLocation(levelPath, step.name))}>
+        <LinkBase base={nodeBase(levelPath, step)}>
           <PagedTable table={step} source={source} version={step.version} hiddenDims={Object.keys(slice)} hideHead linkCells
             onlyValueColumn={path[0]!} />
         </LinkBase>
@@ -372,7 +375,7 @@ function PathOutput({ step, source, slice, path, inline = false, rowLink }: {
   return scroll(
     <LinkBase at={{ keys: rowKeys(step, rows[0]!) }}>
       <PathMissingContext.Provider value={head.loading ? null : missing}>
-        <PathValue value={outputValues(step, rows)[0]!} rest={path} done={NO_PATH} stateKey={step.id} />
+        <PathValue value={outputValues(step, rows)[0]!} rest={path} done={NO_PATH} stateKey={step.id} params={params} />
       </PathMissingContext.Provider>
     </LinkBase>,
   )

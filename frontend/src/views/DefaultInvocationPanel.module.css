@@ -11,6 +11,34 @@
 }
 .type { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; color: var(--fg-dim); }
 .dim { color: var(--fg-dim); font-size: var(--text-sm); }
+/* A workflow's runs: a row each, its glyph, name and status on one line, its progress line under
+   them while work is left. */
+.runs { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.run {
+  display: grid;
+  grid-template-columns: auto minmax(0, max-content) 1fr;
+  align-items: center;
+  column-gap: 6px;
+  font-size: var(--text-sm);
+}
+.run-name {
+  overflow: hidden;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-family: var(--font-mono);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.run-name { cursor: pointer; }
+button.run-name:hover { background: var(--hover-strong); }
+.run-status { color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+.run-status.is-failed { color: var(--danger); }
+.run-line { grid-column: 2 / -1; margin: 1px 0 3px 4px; border-radius: 2px; }
 .error {
   padding: 6px 8px;
   border-radius: 4px;

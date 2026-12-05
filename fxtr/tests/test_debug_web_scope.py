@@ -515,3 +515,13 @@ async def test_entities_are_served_only_through_a_job_in_the_scope(database: Dat
                 cid_from_str(pair.only_producer),
             }
             assert await reachable(tx, JobScope.of([pair.producer]), []) == set()
+
+
+async def test_a_row_value_is_served_as_json_within_the_scope(database: Database) -> None:
+    async with two_jobs(database) as pair:
+        rows = await data(
+            a_reader(database, pair.reuser),
+            "query($c: String!) { outputPage(source: {cid: $c}) { rows { key valueJson } } }",
+            c=pair.result,
+        )
+        assert rows["outputPage"]["rows"] == [{"key": ["s"], "valueJson": 42}]

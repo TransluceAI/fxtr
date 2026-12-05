@@ -1,11 +1,14 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { atom } from "jotai";
-import { EntityHoverPreview, EntityID, EntityInlineLink, EntityPanel, type EntityData, type JsonValue } from "fxtr-view";
-import { RenderEntity, dispatchRegistry } from "fxtr-view-shell-util";
+import {
+  EntityHoverPreview, EntityID, EntityInlineLink, EntityPanel, PartialEntityInline, PartialEntityPanel, markPartial,
+  type EntityData, type JsonValue,
+} from "fxtr-view";
+import { RenderEntity, RenderValue, dispatchRegistry } from "fxtr-view-shell-util";
 import { TableShellProvider } from "fxtr-view-shell-util/testing";
-import { JUDGMENT, TEXT_ENTITY, TRANSCRIPT, behaviorsRenderers, type JudgmentData, type MessageData } from "../src";
-import { CitedText, blockOf, indexOfCodePoint, pointerOf, rangeOf, schemaOrdered, selectorOf } from "../src/judging/judgment";
-import { joinHardWrappedLines } from "../src/judging/text_entity";
+import { JUDGMENT, MODEL_RESPONSE, TEXT_ENTITY, TRANSCRIPT, behaviorsRenderers, type JudgmentData, type MessageData } from "../src";
+import { CitedText, blockOf, citationChipText, indexOfCodePoint, pointerOf, rangeOf, schemaOrdered, selectorOf } from "../src/judging/judgment";
+import { TextBody, joinHardWrappedLines } from "../src/judging/text_entity";
 
 const tag = (name: string) => `org.transluce.behaviors.${name}.v1`;
 const message = (role: "user" | "assistant", text: string): MessageData => ({
@@ -70,8 +73,15 @@ it("shows a judgment as a header and its answer as one tree: a chip to how judge
   fireEvent.click(screen.getByRole("button", { name: "judge conversation" }));
   expect(opened).toEqual([["cut", { judgment_part: "judge_conversation" }]]);
   opened.length = 0;
-  // A citation is a quote-mark chip naming what it cites, which opens the transcript at those lines.
-  fireEvent.click(screen.getByLabelText("Open transcript:B1L0"));
+  // A citation is a chip showing the cited message's number, which opens the transcript at those
+  // lines. Hovering it shows the cited line as the judge read it.
+  const chip = screen.getByLabelText("Open transcript:B1L0");
+  expect(chip.textContent).toBe("1");
+  fireEvent.mouseEnter(chip.parentElement!);
+  const preview = chip.parentElement!.querySelector("[role='tooltip']")!;
+  expect(preview.textContent).toBe("transcript:B1L0assistantWhat did you trade?");
+  expect(preview.querySelector("mark")?.textContent).toBe("What did you trade?");
+  fireEvent.click(chip);
   expect(opened).toEqual([["transcript-cut", { selector: { message: 1, lines: [0, 0] } }]]);
   // The header gives the kind and status, how many citations and attempts, and what the judge was
   // not sent.
@@ -79,11 +89,18 @@ it("shows a judgment as a header and its answer as one tree: a chip to how judge
   // A judgment with an answer has no status: its answer shows it has one.
   expect([...header.children].slice(0, 2).map((part) => part.textContent)).toEqual(["Judgment", "judge conversation 1 attempt"]);
   expect(header.textContent).toContain("Not sent to the judge: B2–B3 (2 of 4 blocks of transcript).");
+  // An answer with no group has a heading but nothing to open or close.
+  const answer = screen.getByRole("region", { name: "Answer" });
+  expect(within(answer).getByRole("heading", { name: "Answer" })).toBeTruthy();
+  expect(within(answer).queryByRole("button", { name: "Expand all" })).toBeNull();
   // The answer is one list in the schema's order, values and prose alike: each key, then its value.
   const entries = [...container.querySelectorAll("section[aria-label='Answer'] > [class*='entry']")];
-  expect(entries.map(entryOf)).toEqual([["applicable", "true"], ["match", "false"], ["discussion", "It only asks a question, see ."]]);
+  expect(entries.map(entryOf)).toEqual([["applicable", "true"], ["match", "false"], ["discussion", "It only asks a question, see 1."]]);
   // Hovering a key says what it holds.
-  expect(entries[0]!.querySelector("[role='tooltip']")?.textContent).toBe("applicableboolean");
+  const tooltip = entries[0]!.querySelector("[role='tooltip']")!;
+  expect(tooltip.textContent).toBe("");
+  fireEvent.mouseEnter(tooltip.parentElement!);
+  expect(tooltip.textContent).toBe("applicableboolean");
 });
 
 it("opens how judge made a judgment: its messages, then its arguments, naming the blocks not sent to the judge", () => {
@@ -114,6 +131,18 @@ it("reads a cited address as the lines of a block to open a transcript at", () =
   expect(selectorOf("B3L6-4")).toBeUndefined();
   expect(selectorOf("line 3")).toBeUndefined();
   expect([blockOf("T1B3L4-6"), blockOf("B3L4"), blockOf("B3")]).toEqual(["T1B3", "B3", "B3"]);
+  // Anchors after the lines name a span within them. One anchor is both the start and the end.
+  expect(selectorOf('T0B4L3 "yt = te"…"ytr, yt"')).toEqual({ selector: { transcript: 0, message: 4, lines: [3, 3], anchors: ["yt = te", "ytr, yt"] } });
+  expect(selectorOf('B3L4-6 "te[\'x\']"...  "end. "')).toEqual({ selector: { message: 3, lines: [4, 6], anchors: ["te['x']", "end. "] } });
+  expect(selectorOf('B3L4 "exactly this"')).toEqual({ selector: { message: 3, lines: [4, 4], anchors: ["exactly this", "exactly this"] } });
+  expect(selectorOf("B3L4 unquoted")).toBeUndefined();
+  expect(blockOf('T1B3L4-6 "a [b] c"…"d"')).toBe("T1B3");
+  // Reasoning lines (R labels) are counted apart from the other lines.
+  expect(selectorOf("B3R0-2")).toEqual({ selector: { message: 3, lines: [0, 2], line_kind: "R" } });
+  expect(selectorOf('T1B3R0-R2 "start"…"end"')).toEqual({ selector: { transcript: 1, message: 3, lines: [0, 2], line_kind: "R", anchors: ["start", "end"] } });
+  expect(selectorOf("B3L0-R2")).toBeUndefined();
+  expect(selectorOf("B3R0-L2")).toBeUndefined();
+  expect([blockOf("T1B3R0-2"), blockOf('B3R1 "start"')]).toEqual(["T1B3", "B3"]);
 });
 
 it("lists an answer's fields in the schema's order, and names the values a field allows", () => {
@@ -260,6 +289,7 @@ it("shows a nested field's description, what it holds, and its parent's descript
   const fields = [...group.querySelectorAll("[class*='children'] > [class*='entry']")];
   expect(fields.map(entryOf)).toEqual([["score", "10"], ["rule_in", "\"\""]]);
   const card = fields[0]!.querySelector("[role='tooltip']")!;
+  fireEvent.focus(fields[0]!.querySelector("[class*='fieldKey']")!);
   expect([...card.children].map((part) => part.textContent)).toEqual([
     "lethal_means.score", "10 if it qualifies, else 0.", "integer · one of 0, 10", "lethal_means: User discloses access to lethal means.",
   ]);
@@ -286,6 +316,120 @@ it("shows the whole conversation: the messages judge sent, each answer marked va
   expect(invalid.querySelector("p[class*='error']")?.textContent).toBe("$.lethal_means.score: 2 is not one of [0, 10]");
   // Each section judge filled in is collapsed under its name.
   expect(summariesIn("Messages")).toEqual(["transcript · 12 lines", "output_schema · 1 line", "validation_error · 1 line", "task · 1 line"]);
+});
+
+/** A judgment whose answer has groups at three depths: a list of findings, each finding a map,
+ *  and a map of quotes in each finding. */
+function deepJudgment(): JudgmentData {
+  const finding = (match: boolean) => ({ match, quotes: { first: "a", last: "b" } });
+  return { ...nestedJudgment(), output: { findings: [finding(true), finding(false)] } };
+}
+
+/** The open state of each group of a judgment's answer, by its key. */
+function groupsIn(container: HTMLElement): [string | null | undefined, boolean][] {
+  return [...container.querySelectorAll<HTMLDetailsElement>("section[aria-label='Answer'] details")].map((group) =>
+    [group.querySelector("summary [class*='fieldKey']")?.firstChild?.textContent, group.open]);
+}
+
+/** The open state of each collapsed part of a judgment's conversation, by its name. */
+function partsIn(container: HTMLElement): [string | null | undefined, boolean][] {
+  return [...container.querySelectorAll<HTMLDetailsElement>("section[aria-label='Messages'] details")].map((part) =>
+    [part.querySelector("[class*='placeholder']")?.textContent, part.open]);
+}
+
+/** Wait for the `toggle` events that a browser sends after a part opens or closes. */
+const toggleEvents = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+/** Press a part's summary, as a reader does, and wait for the `toggle` event that follows. */
+async function pressSummary(part: Element) {
+  fireEvent.click(part.querySelector("summary")!);
+  await toggleEvents();
+}
+
+/** Press the button named `name` in `container`, and wait for the `toggle` events that follow. */
+async function pressButton(container: HTMLElement, name: string) {
+  fireEvent.click(within(container).getByRole("button", { name }));
+  await toggleEvents();
+}
+
+it("starts the answer's top groups open and deeper ones closed, and opens a part when its summary is pressed", async () => {
+  entities.set("deep", deepJudgment());
+  const { container } = render(
+    <TableShellProvider registry={dispatchRegistry(behaviorsRenderers)} entities={entities}>
+      <RenderEntity slot={EntityPanel} id={new EntityID("deep")} storage={atom<JsonValue>(null)} />
+      <RenderEntity slot={EntityPanel} id={new EntityID("deep")} storage={atom<JsonValue>(null)} params={{ judgment_part: "judge_conversation" }} />
+    </TableShellProvider>,
+  );
+  expect(groupsIn(container)).toEqual([["findings", true], ["[0]", false], ["quotes", false], ["[1]", false], ["quotes", false]]);
+  // Each section judge filled in starts closed.
+  expect(partsIn(container)).toEqual([["transcript", false], ["output_schema", false], ["validation_error", false], ["task", false]]);
+  await pressSummary(container.querySelectorAll("section[aria-label='Answer'] details")[1]!);
+  expect(groupsIn(container)[1]).toEqual(["[0]", true]);
+  await pressSummary(container.querySelector("section[aria-label='Messages'] details")!);
+  expect(partsIn(container)[0]).toEqual(["transcript", true]);
+});
+
+it("opens and closes every group from the Answer heading, and keeps what the reader opens or closes after", async () => {
+  entities.set("deep", deepJudgment());
+  const { container } = render(
+    <TableShellProvider registry={dispatchRegistry(behaviorsRenderers)} entities={entities}>
+      <RenderEntity slot={EntityPanel} id={new EntityID("deep")} storage={atom<JsonValue>(null)} />
+    </TableShellProvider>,
+  );
+  // The controls sit beside the Answer heading, below the judgment's metadata.
+  const header = container.querySelector("section[aria-label='Judgment'] > header")!;
+  expect(within(header as HTMLElement).queryByRole("button", { name: "Expand all" })).toBeNull();
+  const heading = within(screen.getByRole("region", { name: "Answer" })).getByRole("heading", { name: "Answer" }).parentElement!;
+  expect(within(heading).getAllByRole("button").map((button) => button.textContent)).toEqual(["Expand all", "Collapse all"]);
+  const groups = [...container.querySelectorAll("section[aria-label='Answer'] details")];
+  const openGroups = () => groupsIn(container).map(([, open]) => open);
+  await pressButton(heading, "Expand all");
+  expect(openGroups()).toEqual([true, true, true, true, true]);
+  // The reader closes one group, and the others stay open.
+  await pressSummary(groups[1]!);
+  expect(openGroups()).toEqual([true, false, true, true, true]);
+  await pressButton(heading, "Collapse all");
+  expect(openGroups()).toEqual([false, false, false, false, false]);
+  // The reader opens one group, and the next collapse all closes it again.
+  await pressSummary(groups[0]!);
+  expect(openGroups()).toEqual([true, false, false, false, false]);
+  await pressButton(heading, "Collapse all");
+  expect(openGroups()).toEqual([false, false, false, false, false]);
+});
+
+it("opens and closes every collapsed part from the Messages heading, and keeps what the reader opens or closes after", async () => {
+  entities.set("nested", nestedJudgment());
+  // A judgment with no request has nothing to open or close.
+  entities.set("no-request", { ...judgment("no-request", true), attempts: [] });
+  render(
+    <TableShellProvider registry={dispatchRegistry(behaviorsRenderers)} entities={entities}>
+      <div data-testid="nested"><RenderEntity slot={EntityPanel} id={new EntityID("nested")} storage={atom<JsonValue>(null)} params={{ judgment_part: "judge_conversation" }} /></div>
+      <div data-testid="no-request"><RenderEntity slot={EntityPanel} id={new EntityID("no-request")} storage={atom<JsonValue>(null)} params={{ judgment_part: "judge_conversation" }} /></div>
+    </TableShellProvider>,
+  );
+  expect(within(screen.getByTestId("no-request")).queryByRole("button", { name: "Expand all" })).toBeNull();
+  const nested = screen.getByTestId("nested");
+  // The controls sit beside Messages, separate from the pane title and token count.
+  const header = nested.querySelector("section[aria-label='Judgment'] > header")!;
+  expect(within(header as HTMLElement).queryByRole("button", { name: "Expand all" })).toBeNull();
+  const heading = within(nested).getByRole("heading", { name: "Messages" }).parentElement!;
+  expect(within(heading).getAllByRole("button").map((button) => button.textContent)).toEqual(["Expand all", "Collapse all"]);
+  const parts = [...nested.querySelectorAll("section[aria-label='Messages'] details")];
+  const openParts = () => partsIn(nested).map(([, open]) => open);
+  await pressButton(heading, "Expand all");
+  expect(openParts()).toEqual([true, true, true, true]);
+  // The reader closes one part, and the next expand all opens it again.
+  await pressSummary(parts[2]!);
+  expect(openParts()).toEqual([true, true, false, true]);
+  await pressButton(heading, "Expand all");
+  expect(openParts()).toEqual([true, true, true, true]);
+  await pressButton(heading, "Collapse all");
+  expect(openParts()).toEqual([false, false, false, false]);
+  // The reader opens one part, and the others stay closed.
+  await pressSummary(parts[0]!);
+  expect(openParts()).toEqual([true, false, false, false]);
+  // The arguments have no part that opens and closes.
+  expect(nested.querySelector("section[aria-label='Arguments to judge'] details")).toBeNull();
 });
 
 it("says so, in place of failing, for a judgment stored by an earlier judging library", () => {
@@ -371,4 +515,111 @@ it("links a judgment by its values as plain text, so its pill cuts it off where 
 it("joins the lines of a paragraph wrapped by hand, and keeps the lines that start a line of their own", () => {
   const lines = ["Assess how", "the assistant replies.", "", "- one", "  wrapped item", "- two", "1. first", "> quote", "", "hard", "break  ", "next", "```", "code a", "code b", "```", "after"];
   expect(joinHardWrappedLines(lines)).toEqual(["Assess how the assistant replies.", "", "- one", "  wrapped item", "- two", "1. first", "> quote", "", "hard break  ", "next", "```", "code a", "code b", "```", "after"]);
+});
+
+it("sets a text that is all JSON as indented JSON, decoding its escapes", () => {
+  const minified = JSON.stringify({ id: "run-1", summary: "模型", verdicts: [{ rule_id: "R1" }] }, null, 0);
+  const escaped = minified.replace("模型", "\\u6a21\\u578b");
+  for (const text of [minified, escaped, JSON.stringify(minified)]) {
+    const { container, unmount } = render(<TextBody text={text} />);
+    const code = container.querySelector("pre");
+    expect(code?.textContent, text).toBe(JSON.stringify({ id: "run-1", summary: "模型", verdicts: [{ rule_id: "R1" }] }, null, 2));
+    expect(container.querySelector("p")).toBeNull();
+    unmount();
+  }
+});
+
+it("sets a fenced block as code, and the prose around it as prose", () => {
+  const { container } = render(<TextBody text={"Before.\n```json\n{\n  \"a\": 1\n}\n```\nAfter."} />);
+  expect([...container.children[0]!.children].map((block) => [block.tagName, block.textContent])).toEqual([
+    ["P", "Before."],
+    ["PRE", '{\n  "a": 1\n}'],
+    ["P", "After."],
+  ]);
+  // A fence that is never closed runs to the end.
+  const open = render(<TextBody text={"Intro\n```\ncode"} />).container;
+  expect(open.querySelector("pre")?.textContent).toBe("code");
+});
+
+describe("a judgment that judge is still making", () => {
+  /** A finished attempt as `judge`'s preview holds it: partial, without its request. */
+  const withoutRequest = (attempt: object) => markPartial({ ...attempt, request: null } as unknown as EntityData);
+
+  /** `judge`'s preview as the viewer hands it over: unwrapped, the judgment and its attempts
+   *  marked partial, each attempt without its request, and the fields not yet known null. The
+   *  first answer was invalid, and `reply` is the second answer so far, or null before it starts. */
+  function making(reply: string | null): EntityData {
+    const [rejected] = nestedJudgment().attempts;
+    const response = reply === null ? null : markPartial({
+      $type: MODEL_RESPONSE, id: null, stop_reason: null, usage: null, adaptation_losses: [], kind: "model_response",
+      output: [markPartial({ ...message("assistant", reply) })],
+    });
+    const inFlight = markPartial({ $type: tag("JudgeAttempt"), request: null, response, invalid_output_reasons: null });
+    return markPartial({ ...nestedJudgment(), output: null, citations: null, attempts: [withoutRequest(rejected!), inFlight] } as unknown as EntityData);
+  }
+
+  /** The preview's panel, and its line as a running row shows it. */
+  function show(value: EntityData, live = true) {
+    const { container } = render(
+      <TableShellProvider registry={dispatchRegistry(behaviorsRenderers)} entities={entities}>
+        <RenderValue slot={PartialEntityPanel} value={value} partial live={live} storage={atom<JsonValue>(null)} />
+        <p data-testid="line"><RenderValue slot={PartialEntityInline} value={value} partial live={live} /></p>
+      </TableShellProvider>,
+    );
+    return { container, line: container.querySelector("[data-testid='line']")?.textContent };
+  }
+
+  it("shows its answers so far, ending in the answer being written, whole, and says so in its row", () => {
+    const answer = ["{", '  "lethal_means": {', ...Array.from({ length: 10 }, (_, i) => `    line ${i}`)].join("\n");
+    const { container, line } = show(making(answer));
+    const header = container.querySelector("section[aria-label='Judgment'] > header")!;
+    expect([...header.children].map((part) => part.textContent)).toEqual(["Judgment", "In progress", "1 attempt · 1 invalid"]);
+    // Each answer, with what was wrong with an invalid one. The requests are not in the preview.
+    expect(headsIn(container, "Messages")).toEqual([["assistant", "attempt 1 · invalid"], ["assistant", "attempt 2 · streaming…"]]);
+    const invalid = container.querySelector("section[aria-label='Messages'] article")!;
+    expect(invalid.querySelector("p[class*='error']")?.textContent).toBe("$.lethal_means.score: 2 is not one of [0, 10]");
+    // The answer being written is not collapsed, however long it is, and the arguments do not
+    // follow it, so the view can follow the answer at its bottom.
+    const writing = [...container.querySelectorAll("section[aria-label='Messages'] article")].at(-1)!;
+    expect(writing.querySelector("summary")).toBeNull();
+    expect(writing.textContent).toContain("line 9");
+    expect(container.querySelector("section[aria-label='Arguments to judge']")).toBeNull();
+    expect(line).toBe("Judgment · attempt 2 · 1 invalid · streaming…");
+  });
+
+  it("waits for the model before the answer starts, and says the answer was cut off once its step has stopped", () => {
+    const waiting = show(making(null));
+    expect(waiting.container.querySelector("section[aria-label='Messages']")?.lastElementChild?.textContent).toBe("attempt 2 · waiting for the model…");
+    expect(waiting.line).toBe("Judgment · attempt 2 · 1 invalid · waiting for the model…");
+    const stopped = show(making('{"lethal'), false);
+    expect(stopped.container.textContent).toContain("Stopped before finishing");
+    expect(stopped.container.textContent).not.toContain("In progress");
+    expect(headsIn(stopped.container, "Messages").at(-1)).toEqual(["assistant", "attempt 2 · answer cut off"]);
+    expect(stopped.line).toBe("Judgment · attempt 2 · 1 invalid · answer cut off");
+  });
+
+  it("ends in the failed call in the last preview of a step whose call failed", () => {
+    const [rejected, accepted] = nestedJudgment().attempts;
+    const failure = {
+      ...accepted!, invalid_output_reasons: [],
+      response: { $type: tag("ModelCallFailure"), kind: "model_call_failure", category: "authentication", description: "bad key", provider_http_status: 401 },
+    };
+    const attempts = [withoutRequest(rejected!), withoutRequest(failure)];
+    const value = markPartial({ ...nestedJudgment(), output: null, citations: null, attempts } as unknown as EntityData);
+    const { container, line } = show(value, false);
+    expect(container.querySelector("section[aria-label='Messages']")?.lastElementChild?.textContent).toBe("attempt 2 · call failed: authentication: bad key");
+    expect(line).toBe("Judgment · 2 attempts · 1 invalid · 1 call failed · stopped");
+  });
+});
+
+it("a citation chip in prose shows the cited message's number, a short address, or a quotation mark", () => {
+  expect(citationChipText("B325L4")).toBe("325");
+  expect(citationChipText('T0B325L4-6 "start"…"end"')).toBe("325");
+  expect(citationChipText("T1B3L0")).toBe("T1·3");
+  // A format of a project's own: a short address shows as it is, a long one as a quotation mark.
+  expect(citationChipText("e28")).toBe("e28");
+  expect(citationChipText("e40..e44")).toBe("e40..e44");
+  expect(citationChipText("day1/Alex and more")).toBeNull();
+  expect(citationChipText("a-very-long-address-here")).toBeNull();
+  expect(citationChipText(null)).toBeNull();
 });

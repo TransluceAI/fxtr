@@ -12,11 +12,26 @@ class Backend {
   failSteps = false
   failVersions = false
   calls = { versions: 0, invocation: 0, array: 0, overview: 0 }
+  /** While set, overview reads wait for it. */
+  gate: Promise<void> | null = null
+  /** How many overview reads were aborted while they waited. */
+  aborted = 0
 
-  fetch = async (_url: string, init: { body: string }) => {
+  /** Make overview reads wait until the returned function is called. */
+  hold(): () => void {
+    let release!: () => void
+    this.gate = new Promise((resolve) => (release = resolve))
+    return () => {
+      this.gate = null
+      release()
+    }
+  }
+
+  fetch = async (_url: string, init: { body: string; signal?: AbortSignal }) => {
     const { query, variables } = JSON.parse(init.body) as { query: string; variables: Record<string, unknown> }
     if (query.includes('levelOverview')) {
       this.calls.overview += 1
+      if (this.gate) await this.waitFor(this.gate, init.signal)
       if (this.failVersions) throw new Error('backend down')
       return reply({levelOverview: overviewOf(structuredClone(this.invocation), this.version)})
     }
@@ -42,6 +57,17 @@ class Backend {
       throw new Error('trace must not fetch full arrays')
     }
     throw new Error(`unexpected query ${query}`)
+  }
+
+  /** Wait for `gate`, or reject (and count the abort) when `signal` aborts first. */
+  private waitFor(gate: Promise<void>, signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+      signal?.addEventListener('abort', () => {
+        this.aborted += 1
+        reject(signal.reason)
+      }, { once: true })
+      void gate.then(resolve)
+    })
   }
 }
 
@@ -109,6 +135,86 @@ describe('the live store', () => {
     backend.failVersions = false
     expect((await live.readOverview('job', 'root')).version).toBe('v1')
     expect(level.state.status).toBe('ready')
+    expect(live.overviewEntry('job', 'root').value!.version).toBe('v1')
+  })
+
+  it('stops a first read that only an aborted preview waits on, and adds no entry for it', async () => {
+    const release = backend.hold()
+    const preview = new AbortController()
+    const read = live.readOverview('job', 'root', preview.signal)
+    expect(backend.calls.overview).toBe(1)
+    preview.abort()
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    expect(backend.aborted).toBe(1)
+    release()
+    // The aborted read added no entry, so the job's view starts a new load.
+    const entry = live.overviewEntry('job', 'root')
+    expect(entry.state.status).toBe('pending')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(entry.state.status).toBe('ready')
+    expect(backend.calls.overview).toBe(2)
+  })
+
+  it('lets a first read run on for another preview that waits on it', async () => {
+    const release = backend.hold()
+    const first = new AbortController()
+    const second = new AbortController()
+    const aborted = live.readOverview('job', 'root', first.signal)
+    const waiting = live.readOverview('job', 'root', second.signal)
+    first.abort()
+    // Only the aborted read rejects, at once; the load goes on.
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+    expect(backend.aborted).toBe(0)
+    release()
+    expect((await waiting).version).toBe('v1')
+    expect(live.overviewEntry('job', 'root').value!.version).toBe('v1')
+    expect(backend.calls.overview).toBe(1)
+  })
+
+  it('stops a first read when every preview that waits on it aborts', async () => {
+    const release = backend.hold()
+    const first = new AbortController()
+    const second = new AbortController()
+    const reads = [live.readOverview('job', 'root', first.signal), live.readOverview('job', 'root', second.signal)]
+    first.abort()
+    second.abort()
+    for (const read of reads) await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    expect(backend.calls.overview).toBe(1)
+    expect(backend.aborted).toBe(1)
+    release()
+  })
+
+  it("lets a first load run on for the job's view", async () => {
+    const release = backend.hold()
+    const preview = new AbortController()
+    const read = live.readOverview('job', 'root', preview.signal)
+    // The job opens from the preview while the load is in flight.
+    const level = live.levelEntry('job', 'root')
+    preview.abort()
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(level.state.status).toBe('ready')
+    expect(backend.calls.overview).toBe(1)
+    expect(backend.aborted).toBe(0)
+  })
+
+  it('keeps a loaded entry when its preview aborts later, and an aborted refresh leaves it as it was', async () => {
+    const preview = new AbortController()
+    expect((await live.readOverview('job', 'root', preview.signal)).version).toBe('v1')
+    preview.abort()
+    expect(live.overviewEntry('job', 'root').value!.version).toBe('v1')
+    expect(backend.calls.overview).toBe(1)
+    // A refresh stops with its preview.
+    backend.version = 'v2'
+    const release = backend.hold()
+    const next = new AbortController()
+    const read = live.readOverview('job', 'root', next.signal)
+    next.abort()
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    expect(backend.aborted).toBe(1)
+    release()
+    await vi.advanceTimersByTimeAsync(0)
     expect(live.overviewEntry('job', 'root').value!.version).toBe('v1')
   })
 

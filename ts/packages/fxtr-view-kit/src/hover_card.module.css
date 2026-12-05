@@ -1,0 +1,33 @@
+.anchor { display: inline-block; }
+
+/* The card has the size of the viewer's own hover card. `place` in hover_card.tsx sets the
+   card's top and left. */
+.card {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(300px, calc(100vh - 16px));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+  color: var(--fg);
+  /* The card is a child of the element in the document, so the card resets the text styles that
+     it would inherit from the element (a mono chip, an uppercase heading). */
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  white-space: normal;
+}
+
+/* A browser without the popover API ignores the `popover` attribute. */
+.card[data-open="false"] { display: none; }

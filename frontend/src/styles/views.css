@@ -25,3 +25,8 @@
 
 /* ── An opened entity. Positioned for the renderer info button in its corner (views/RendererInfo). ── */
 .view-panel { position: relative; font-size: var(--text-md); line-height: 1.45; }
+
+/* What panel find mode made inert, so the browser's find searches only the active panel
+   (panes/panelFindMode.ts): dimmed, as the collapsed trace is, so the reader sees why it does not
+   respond. */
+[data-panel-find-inert] { opacity: 0.6; }

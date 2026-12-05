@@ -6,8 +6,9 @@ runs — on the engine, and again on a second attempt and in a later job."""
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import anyio
 import pytest
@@ -19,6 +20,8 @@ from postgres_testing import (
     active,
     age_heartbeat,
     behind,
+    entity_queries,
+    queried_cids,
     request,
     runner_task,
     running_root,
@@ -27,12 +30,15 @@ from postgres_testing import (
     start_step,
     wait_until,
 )
+from sqlalchemy import select
 
 import fxtr
 from fxtr.core import codec
+from fxtr.core.entities import BoundID
 from fxtr.core.entity_data import EntityID
 from fxtr.duckdb_engine import local_query
 from fxtr.entity_defns.array import Array, ArrayType
+from fxtr.entity_defns.dataclass_entity import DataclassEntity
 from fxtr.entity_defns.query import count, value
 from fxtr.entity_defns.query_plan import QueryPlan
 from fxtr.entity_defns.schema import IdSchema, optional, struct_of
@@ -47,8 +53,10 @@ from fxtr.runner.steps import StepRequest
 pytest.importorskip("sqlalchemy")
 
 from fxtr.runner.postgres import execution, ledger  # noqa: E402
+from fxtr.runner.postgres import runner as runner_module  # noqa: E402
 from fxtr.runner.postgres.database import Database, Transaction  # noqa: E402
 from fxtr.runner.postgres.entities import PostgresEntityStorage  # noqa: E402
+from fxtr.runner.postgres.evaluator import Evaluator  # noqa: E402
 from fxtr.runner.postgres.execution import (  # noqa: E402
     AttemptRecord,
     StartInvocation,
@@ -62,6 +70,10 @@ from fxtr.runner.postgres.runner import (  # noqa: E402
     RunLimits,
     RunnerSettings,
     run_job,
+)
+from fxtr.runner.postgres.schema import attempts  # noqa: E402
+from fxtr.runner.postgres.shared_inputs_of_mapped_steps import (
+    SharedInputsOfMappedSteps,  # noqa: E402
 )
 
 pytestmark = pytest.mark.anyio
@@ -141,6 +153,62 @@ async def double_once(context: WorkflowContext, x: ArrayHandle[int]) -> ArrayHan
 @workflow(inputs={"ids": IDS_TYPE}, output=IDS_TYPE)
 async def double_each(context: WorkflowContext, ids: ArrayHandle[int]) -> ArrayHandle[int]:
     return context.run_step("double", double, {"x": ids}, map_over=["id"])
+
+
+@step(inputs={"values": IDS_TYPE}, output=int)
+async def add_up(context: StepContext, values: Array[int]) -> int:
+    STEP_CALLS[0] += 1
+    return sum(int(cast("int", each)) for each in values.raw_values())
+
+
+@step(inputs={"x": int}, output=int)
+async def refuse(context: StepContext, x: int) -> int:
+    raise ValueError("refused")
+
+
+@workflow(inputs={"ids": IDS_TYPE}, output=int)
+async def double_each_then_add_up_then_double(
+    context: WorkflowContext, ids: ArrayHandle[int]
+) -> ArrayHandle[int]:
+    """A mapped step, then a step over all of its results, then a step over that one's output."""
+    doubled = context.run_step("double", double, {"x": ids}, map_over=["id"])
+    total = context.run_step("total", add_up, {"values": doubled})
+    return context.run_step("again", double, {"x": total})
+
+
+@workflow(inputs={"x": int}, output=int)
+async def refuse_then_double(context: WorkflowContext, x: ArrayHandle[int]) -> ArrayHandle[int]:
+    """A step that fails, then a step that takes the failed step's output."""
+    refused = context.run_step("refuse", refuse, {"x": x})
+    return context.run_step("double", double, {"x": refused})
+
+
+@step(inputs={"x": int, "y": int}, output=int)
+async def add(context: StepContext, x: int, y: int) -> int:
+    STEP_CALLS[0] += 1
+    return x + y
+
+
+@workflow(inputs={"a": IDS_TYPE, "b": IDS_TYPE}, output=IDS_TYPE)
+async def add_each_then_filter(
+    context: WorkflowContext, a: ArrayHandle[int], b: ArrayHandle[int]
+) -> ArrayHandle[int]:
+    """A mapped step, then a second one whose two inputs must have the same keys, then a query
+    over the second step's output. The second step is ready to expand only when the first step
+    has finished, which is after the body has returned."""
+    doubled = context.run_step("double", double, {"x": a}, map_over=["id"])
+    added = context.run_step("add", add, {"x": doubled, "y": b}, map_over=["id"])
+    return added.query().filter(value() >= 0).collect()
+
+
+OTHER_KEYS = Array.from_items([((7,), 30), ((8,), 40)], IDS_TYPE)
+"""An array whose keys are not those of ``IDS``, so that a step mapped over both with an exact
+join cannot be expanded."""
+
+
+SLOW_FALLBACK = RunnerSettings(reconcile_interval=60, poll_interval=60)
+"""Settings whose fallback intervals are longer than a test may take: a pass that only a fallback
+interval would start makes the test time out."""
 
 
 # ---- helpers ----
@@ -351,6 +419,78 @@ async def test_a_runner_holds_an_item_until_its_task_ends_and_then_wakes_its_top
     listener.close()
 
 
+async def test_a_chain_of_steps_after_a_mapped_step_starts_without_a_fallback_pass(
+    database: Database,
+) -> None:
+    """Each step of a chain starts in the pass that collects the step before it. No wake follows
+    a collection, so a step left for the next pass would wait for the fallback interval."""
+    job = await jobs(database).create(double_each_then_add_up_then_double, {"ids": IDS})
+    registry = FunctionRegistry([double_each_then_add_up_then_double, double, add_up])
+    with anyio.fail_after(10):
+        settled = await run(database, job, registry, settings=SLOW_FALLBACK)
+    assert settled.state == "succeeded", await explain(database, job)
+    assert STEP_CALLS[0] == len(IDS) + 2  # the two mapped calls, the total, and the last double
+
+
+async def test_a_step_that_takes_a_failed_steps_output_stops_the_job_without_a_fallback_pass(
+    database: Database,
+) -> None:
+    """A step that fails gives its run node an error in the collection, and the step that takes
+    its output takes the error. The attempt ends in the same pass, not at the fallback interval."""
+    job = await jobs(database).create(refuse_then_double, {"x": Array.scalar(3, int)})
+    registry = FunctionRegistry([refuse_then_double, refuse, double])
+    with anyio.fail_after(10):
+        settled = await run(database, job, registry, settings=SLOW_FALLBACK)
+    assert settled.state == "stopped", await explain(database, job)
+    assert STEP_CALLS[0] == 0  # the second step never ran
+
+
+def passes_with_a_failed_expansion(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Watch the evaluator for the passes in which an expansion fails.
+
+    A job usually gets one more wake soon after such a pass, by chance, and that wake hides a
+    pass that left work undone. So a test asks about the pass itself, not about the time.
+
+    Returns:
+        A list that gets one item for each pass in which an expansion failed: whether the
+        attempt had ended when that pass returned.
+    """
+    ended_in_the_same_pass: list[bool] = []
+    step_of, fail_node = Evaluator.step, Evaluator._fail_node  # pyright: ignore[reportPrivateUsage]
+    failed = [False]
+
+    def failing(self: Evaluator, identity: Any, exc: Exception) -> None:
+        failed[0] = True
+        fail_node(self, identity, exc)
+
+    async def watched(self: Evaluator) -> None:
+        failed[0] = False
+        await step_of(self)
+        if failed[0]:
+            ended_in_the_same_pass.append(self._attempt.ended)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(Evaluator, "_fail_node", failing)
+    monkeypatch.setattr(Evaluator, "step", watched)
+    return ended_in_the_same_pass
+
+
+async def test_a_query_over_a_step_that_cannot_be_expanded_fails_without_a_fallback_pass(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The expansion of a step fails in the pass that collects the step before it, and gives
+    the step's run node an error. The query node that reads the step's output takes the error
+    in the same pass. No wake follows a failed expansion, so a node left for the next pass would
+    wait for the fallback interval."""
+    ended_in_the_same_pass = passes_with_a_failed_expansion(monkeypatch)
+    job = await jobs(database).create(add_each_then_filter, {"a": IDS, "b": OTHER_KEYS})
+    registry = FunctionRegistry([add_each_then_filter, double, add])
+    with anyio.fail_after(10):
+        settled = await run(database, job, registry, settings=SLOW_FALLBACK)
+    assert settled.state == "stopped", await explain(database, job)
+    assert ended_in_the_same_pass == [True]
+    assert STEP_CALLS[0] == len(IDS)  # the first step's calls ran, and no call of ``add``
+
+
 async def test_step_completions_progress_without_reconciling_a_live_workflow(
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -426,6 +566,77 @@ async def test_periodic_reconciliation_recovers_dropped_pushes_with_a_live_paren
     assert (await runner.run()).state == "succeeded"
     assert dropped > 0
     assert STEP_CALLS[0] == len(IDS)
+
+
+async def test_no_timed_reconciliation_runs_while_steps_wait_for_a_slot(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner starts no timed reconcile pass while a step waits for a slot. A waiting step
+    proves that the queue has work, and no step can start or finish while a pass reads the job
+    (see ``JobRunner._timed_reconcile_due``)."""
+    global GATE
+    GATE = anyio.Event()  # holds the one running step open, so the other steps keep waiting
+    job = await jobs(database).create(double_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(
+        database, job, double_each, double, settings=FAST, limits=RunLimits(steps=1)
+    )
+    reconcile = runner._reconcile
+    passes = 0
+
+    async def counted() -> execution.JobAttemptRecord | None:
+        nonlocal passes
+        passes += 1
+        return await reconcile()
+
+    monkeypatch.setattr(runner, "_reconcile", counted)
+    async with runner_task(runner) as outcome:
+        await wait_until_a_step_runs(database)
+        before = passes
+        await anyio.sleep(5 * FAST.reconcile_interval)
+        while_waiting = passes - before
+        GATE.set()
+    assert while_waiting == 0
+    assert outcome.settled is not None and outcome.settled.state == "succeeded"
+    assert STEP_CALLS[0] == len(STAGGERED_IDS)
+
+
+async def test_a_dropped_push_is_recovered_once_no_step_waits_for_a_slot(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner still runs a step that never reached the queue, although the runner skipped
+    its timed reconcile passes while other steps waited for a slot. The timed passes resume
+    when no step waits, and the next pass queues the missing step."""
+    job = await jobs(database).create(double_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(
+        database, job, double_each, double, settings=FAST, limits=RunLimits(steps=1)
+    )
+    reconcile = runner._reconcile
+    enqueue = runner.enqueue
+    # True only in the scheduling task, and only while a reconcile pass runs.
+    reconciling = contextvars.ContextVar("reconciling", default=False)
+    dropped: list[execution.WorkItem] = []
+
+    async def counted() -> execution.JobAttemptRecord | None:
+        token = reconciling.set(True)
+        try:
+            return await reconcile()
+        finally:
+            reconciling.reset(token)
+
+    def drop_one(item: execution.WorkItem) -> None:
+        if isinstance(item, execution.StartStep) and not reconciling.get():
+            if not dropped:
+                dropped.append(item)
+            if item == dropped[0]:
+                return  # only a reconcile pass may queue the dropped step
+        enqueue(item)
+
+    monkeypatch.setattr(runner, "_reconcile", counted)
+    monkeypatch.setattr(runner, "enqueue", drop_one)
+    with anyio.fail_after(10):
+        assert (await runner.run()).state == "succeeded"
+    assert dropped
+    assert STEP_CALLS[0] == len(STAGGERED_IDS)
 
 
 async def test_two_pushes_for_one_invocation_start_one_attempt(database: Database) -> None:
@@ -944,3 +1155,434 @@ async def test_what_reading_a_request_that_is_not_one_raises_is_in_the_unreadabl
     fresh = PostgresEntityStorage(database)  # not holding what the first one stored
     with pytest.raises(UNREADABLE_REQUEST):
         await fresh.load(stored.entity_id.bind_type(StepRequest))
+
+
+# ---- the shared entity cache ----
+
+WEIGHTS_TYPE = ArrayType.of(("[weight: int]", int))
+WEIGHTS = Array.from_items([((1,), 3), ((2,), 4)], WEIGHTS_TYPE)
+MANY_IDS = Array.from_items([((key,), 10 * key) for key in range(1, 9)], IDS_TYPE)
+
+
+@step(inputs={"x": int, "weights": WEIGHTS_TYPE}, output=int)
+async def weigh(context: StepContext, x: int, weights: Array[int]) -> int:
+    STEP_CALLS[0] += 1
+    return x * sum(int(cast("int", each)) for each in weights.raw_values())
+
+
+@workflow(inputs={"ids": IDS_TYPE, "weights": WEIGHTS_TYPE}, output=IDS_TYPE)
+async def weigh_each(
+    context: WorkflowContext, ids: ArrayHandle[int], weights: ArrayHandle[int]
+) -> ArrayHandle[int]:
+    """A step mapped over ``ids``. Every call also gets all of ``weights``."""
+    return context.run_step("weigh", weigh, {"x": ids, "weights": weights}, map_over=["id"])
+
+
+async def reads_of(
+    database: Database, entity_id: EntityID, job: JobID, *functions: Any
+) -> tuple[int, JobRunner]:
+    """Run a job, one step call at a time, and count how many times Postgres was asked for one
+    entity while the job ran.
+
+    Returns:
+        The number of reads of the entity, and the runner that ran the job.
+    """
+    runner = await a_runner(database, job, *functions, limits=RunLimits(steps=1))
+    queries = entity_queries(database)
+    with anyio.fail_after(30):
+        settled = await runner.run()
+    assert settled.state == "succeeded", await explain(database, job)
+    return queried_cids(queries).count(entity_id.cid), runner
+
+
+async def weights_as_a_step_call_gets_them(database: Database) -> EntityID:
+    """The ID of the ``weights`` input as the evaluator stores it for each call of ``weigh``."""
+    return (await PostgresEntityStorage(database).store(WEIGHTS)).entity_id
+
+
+def keep_no_shared_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the runner's table keep nothing for a mapped step, to show what the table saves."""
+    monkeypatch.setattr(
+        SharedInputsOfMappedSteps, "add_mapped_step", lambda self, step, inputs: None
+    )
+
+
+async def test_step_calls_do_not_read_an_input_that_they_share(database: Database) -> None:
+    """Every call of ``weigh`` gets all of ``weights``. The evaluator adds the step to the
+    runner's table when it expands the step, so no call reads the input from Postgres."""
+    weights = await weights_as_a_step_call_gets_them(database)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    reads, runner = await reads_of(database, weights, job, weigh_each, weigh)
+    assert STEP_CALLS[0] == len(MANY_IDS)
+    # The one read is the workflow attempt's, which loads its own inputs before it expands the
+    # step. The input of the job and the input of each call are the same entity.
+    assert reads <= 1
+    # The step's run node settled, so the evaluator removed the step from the table.
+    assert len(runner._shared_inputs_of_mapped_steps) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_without_the_table_each_step_call_reads_an_input_that_the_calls_share(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control of the test above: with nothing in the table, every call reads the shared
+    input."""
+    keep_no_shared_inputs(monkeypatch)
+    weights = await weights_as_a_step_call_gets_them(database)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    reads, _ = await reads_of(database, weights, job, weigh_each, weigh)
+    assert reads >= len(MANY_IDS)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Scale(DataclassEntity, fxtr_type="test.fxtr.runner.scale"):
+    """An entity that a job passes to every call of a mapped step by reference."""
+
+    factor: int
+
+
+@step()
+async def scale(context: StepContext, x: int, by: Scale) -> int:
+    STEP_CALLS[0] += 1
+    return x * by.factor
+
+
+@workflow()
+async def scale_each(
+    context: WorkflowContext,
+    ids: Annotated[ArrayHandle[int], "[id: int]"],
+    by: Annotated[ArrayHandle[BoundID[Scale]], "[]"],
+) -> Annotated[ArrayHandle[int], "[id: int]"]:
+    """A step mapped over ``ids``. Every call also gets a reference to one ``Scale``."""
+    return context.run_step("scale", scale, {"x": ids, "by": by}, map_over=["id"])
+
+
+async def a_job_that_scales(database: Database) -> tuple[JobID, EntityID]:
+    """Create a ``scale_each`` job over ``MANY_IDS``.
+
+    Returns:
+        The job, and the ID of the ``Scale`` that every call of ``scale`` gets a reference to.
+    """
+    store = PostgresEntityStorage(database)
+    by = await store.store(Scale(factor=3))
+    inputs = {"ids": MANY_IDS, "by": Array.scalar(by, BoundID[Scale])}
+    return await Jobs(database, store).create(scale_each, inputs), by.entity_id
+
+
+async def test_the_entity_that_a_shared_input_refers_to_is_read_once(database: Database) -> None:
+    """Every call of ``scale`` gets the same reference to a ``Scale``, and loads the ``Scale``
+    for its ``by`` parameter. The table keeps what a shared input refers to, so only the first
+    call reads the ``Scale`` from Postgres."""
+    job, by = await a_job_that_scales(database)
+    reads, runner = await reads_of(database, by, job, scale_each, scale)
+    assert STEP_CALLS[0] == len(MANY_IDS)
+    assert reads == 1
+    assert len(runner._shared_inputs_of_mapped_steps) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_without_the_table_each_step_call_reads_the_entity_that_a_shared_input_refers_to(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_no_shared_inputs(monkeypatch)
+    job, by = await a_job_that_scales(database)
+    reads, _ = await reads_of(database, by, job, scale_each, scale)
+    assert reads >= len(MANY_IDS)
+
+
+# ---- grouped starts ----
+
+
+async def step_states(database: Database) -> list[str]:
+    """The state of every step attempt, sorted."""
+    async with database.transaction() as tx:
+        rows = await tx.execute(select(attempts.c.state).where(attempts.c.kind == "step"))
+        return sorted(row.state for row in rows)
+
+
+def record_grouped_starts(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record the keys of every call of ``execution.start_step_attempts``, in the returned list."""
+    calls: list[list[str]] = []
+    start = execution.start_step_attempts
+
+    async def recorded(tx: Transaction, job_attempt: Any, cache_keys: Any) -> Any:
+        calls.append(list(cache_keys))
+        return await start(tx, job_attempt, cache_keys)
+
+    monkeypatch.setattr(execution, "start_step_attempts", recorded)
+    return calls
+
+
+async def test_step_attempts_that_are_ready_at_the_same_moment_start_together(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The calls of a mapped step become ready together, and the start worker starts the ones
+    that have a slot in one transaction."""
+    calls = record_grouped_starts(monkeypatch)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    with anyio.fail_after(30):
+        settled = await run(database, job, FunctionRegistry([weigh_each, weigh]))
+    assert settled.state == "succeeded", await explain(database, job)
+    assert STEP_CALLS[0] == len(MANY_IDS)
+    assert sum(len(keys) for keys in calls) == len(MANY_IDS)
+    assert len(calls) < len(MANY_IDS) and max(len(keys) for keys in calls) > 1
+
+
+async def test_a_grouped_start_that_fails_starts_each_step_alone(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the transaction of a grouped start raises, the runner starts each step of the group in
+    a transaction of its own, and the job goes on."""
+    start = execution.start_step_attempts
+    refused: list[int] = []
+
+    async def refuse_groups(tx: Transaction, job_attempt: Any, cache_keys: Any) -> Any:
+        if len(cache_keys) > 1:
+            refused.append(len(cache_keys))
+            raise RuntimeError("a grouped start that fails")
+        return await start(tx, job_attempt, cache_keys)
+
+    monkeypatch.setattr(execution, "start_step_attempts", refuse_groups)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    with anyio.fail_after(30):
+        settled = await run(database, job, FunctionRegistry([weigh_each, weigh]))
+    assert settled.state == "succeeded", await explain(database, job)
+    assert refused and STEP_CALLS[0] == len(MANY_IDS)
+
+
+async def test_a_start_that_commits_after_a_second_interrupt_is_abandoned(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second interrupt comes while the start worker starts a group. The start commits for
+    every key of the group. Each item task then abandons its attempt, so no row stays
+    ``running``, and no step function runs."""
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    runner = await a_runner(database, job, weigh_each, weigh)
+    start = execution.start_step_attempts
+    interrupted: list[int] = []
+
+    async def interrupt_twice(tx: Transaction, job_attempt: Any, cache_keys: Any) -> Any:
+        started = await start(tx, job_attempt, cache_keys)
+        if not interrupted:
+            interrupted.append(len(cache_keys))
+            runner.interrupt()
+            runner.interrupt()
+        return started
+
+    monkeypatch.setattr(execution, "start_step_attempts", interrupt_twice)
+    with anyio.fail_after(30):
+        async with runner_task(runner) as outcome:
+            pass
+    assert outcome.error is None
+    assert outcome.settled is not None and outcome.settled.state == "cancelled"
+    assert interrupted == [len(MANY_IDS)]
+    assert await step_states(database) == ["abandoned"] * len(MANY_IDS)
+    assert STEP_CALLS[0] == 0
+
+
+async def test_a_queued_step_has_no_task(database: Database) -> None:
+    """A step that waits for a slot is only its key in the runner's queue. The runner starts an
+    item task for a step when the step has a slot."""
+    global GATE
+    GATE = anyio.Event()  # holds the one running step open, so the other steps keep waiting
+    job = await jobs(database).create(double_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(database, job, double_each, double, limits=RunLimits(steps=1))
+    async with runner_task(runner) as outcome:
+        await wait_until_a_step_runs(database)
+        queued = len(runner._step_queue)  # pyright: ignore[reportPrivateUsage]
+        item_tasks = len(runner._item_scopes)  # pyright: ignore[reportPrivateUsage]
+        GATE.set()
+    assert queued == len(STAGGERED_IDS) - 1
+    assert item_tasks == 2  # the workflow's item task, and the item task of the step that runs
+    assert outcome.settled is not None and outcome.settled.state == "succeeded"
+    assert STEP_CALLS[0] == len(STAGGERED_IDS) and STEPS_AT_ONCE[0] == 1
+
+
+async def test_an_interrupt_drops_the_steps_that_wait_for_a_slot(database: Database) -> None:
+    """The first interrupt lets the running step finish and starts none of the queued steps."""
+    global GATE
+    GATE = anyio.Event()
+    job = await jobs(database).create(double_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(database, job, double_each, double, limits=RunLimits(steps=1))
+    async with runner_task(runner) as outcome:
+        await wait_until_a_step_runs(database)
+        runner.interrupt()
+        await anyio.sleep(0.2)
+        assert not runner._step_queue  # pyright: ignore[reportPrivateUsage]
+        GATE.set()
+    assert outcome.settled is not None and outcome.settled.state == "cancelled"
+    assert STEP_CALLS[0] == 1
+    assert await step_states(database) == ["completed"]
+
+
+async def test_the_runners_workers_have_stopped_when_the_run_returns(database: Database) -> None:
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    runner = await a_runner(database, job, weigh_each, weigh)
+    with anyio.fail_after(30):
+        assert (await runner.run()).state == "succeeded"
+    assert runner._completions_stopped  # pyright: ignore[reportPrivateUsage]
+    assert not runner._grouped_entity_reads._running  # pyright: ignore[reportPrivateUsage]
+    assert not runner._live and not runner._step_queue  # pyright: ignore[reportPrivateUsage]
+
+
+# ---- grouped completions ----
+
+
+def spy_on_completion_groups(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the size of every call of ``close_group_as_completed`` that the runner makes, in the
+    returned list."""
+    sizes: list[int] = []
+    write = runner_module.close_group_as_completed
+
+    async def recorded(database: Database, completions: Any) -> Any:
+        sizes.append(len(completions))
+        return await write(database, completions)
+
+    monkeypatch.setattr(runner_module, "close_group_as_completed", recorded)
+    return sizes
+
+
+async def test_step_attempts_that_finish_at_the_same_moment_complete_together(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The calls of a mapped step finish close together. The first one to finish is written
+    alone at once, and the ones that finish during that write share the next one."""
+    sizes = spy_on_completion_groups(monkeypatch)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    with anyio.fail_after(30):
+        settled = await run(database, job, FunctionRegistry([weigh_each, weigh]))
+    assert settled.state == "succeeded", await explain(database, job)
+    assert sum(sizes) == len(MANY_IDS)
+    assert len(sizes) < len(MANY_IDS) and max(sizes) > 1
+
+
+async def test_a_grouped_completion_that_fails_completes_each_step_alone(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the write of a grouped completion raises, the runner writes each completion of the
+    group alone. No result is lost, and no step runs again."""
+    write = runner_module.close_group_as_completed
+    refused: list[int] = []
+
+    async def refuse_groups(database: Database, completions: Any) -> Any:
+        if len(completions) > 1:
+            refused.append(len(completions))
+            raise RuntimeError("a grouped completion that fails")
+        return await write(database, completions)
+
+    monkeypatch.setattr(runner_module, "close_group_as_completed", refuse_groups)
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    with anyio.fail_after(30):
+        settled = await run(database, job, FunctionRegistry([weigh_each, weigh]))
+    assert settled.state == "succeeded", await explain(database, job)
+    assert refused and STEP_CALLS[0] == len(MANY_IDS)
+
+
+async def test_a_completion_that_commits_for_a_cancelled_item_task_is_kept(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An item task is cancelled while a grouped completion holds its result. The grouped
+    completion commits for every attempt of the group, so the result is kept, and the step does
+    not run again."""
+    job = await jobs(database).create(weigh_each, {"ids": MANY_IDS, "weights": WEIGHTS})
+    runner = await a_runner(database, job, weigh_each, weigh)
+    write = runner_module.close_group_as_completed
+    cancelled: list[str] = []
+
+    async def cancel_one(database: Database, completions: Any) -> Any:
+        answers = await write(database, completions)
+        if not cancelled and len(completions) > 1:
+            attempt, _ = completions[-1]
+            cancelled.append(attempt.cache_key)
+            item = execution.StartStep(attempt.cache_key)
+            runner._item_scopes[item].cancel()  # pyright: ignore[reportPrivateUsage]
+        return answers
+
+    monkeypatch.setattr(runner_module, "close_group_as_completed", cancel_one)
+    with anyio.fail_after(30):
+        async with runner_task(runner) as outcome:
+            pass
+    assert outcome.error is None
+    assert outcome.settled is not None and outcome.settled.state == "succeeded", await explain(
+        database, job
+    )
+    (key,) = cancelled
+    async with database.transaction() as tx:
+        rows = (await tx.execute(select(attempts.c.state).where(attempts.c.cache_key == key))).all()
+    assert [row.state for row in rows] == ["completed"]
+    assert STEP_CALLS[0] == len(MANY_IDS)
+
+
+@step(inputs={"x": int}, output=int)
+async def one_early(context: StepContext, x: int) -> int:
+    if x > 1:
+        await anyio.sleep(0.5)  # the call for 1 finishes long before the other calls
+    return x
+
+
+@workflow(inputs={"ids": IDS_TYPE}, output=IDS_TYPE)
+async def one_early_each(context: WorkflowContext, ids: ArrayHandle[int]) -> ArrayHandle[int]:
+    """A mapped step whose first call finishes early, so its result is written alone."""
+    return context.run_step("one_early", one_early, {"x": ids}, map_over=["id"])
+
+
+async def test_a_killed_runner_records_the_results_that_wait(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner's task is cancelled while one group of results is written and the other
+    results wait. The completion worker writes all of them before it stops, so no result is
+    lost."""
+    job = await jobs(database).create(one_early_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(database, job, one_early_each, one_early)
+    write = runner_module.close_group_as_completed
+    sizes: list[int] = []
+    runs: list[Any] = []
+
+    async def kill_during_the_first_write(database: Database, completions: Any) -> Any:
+        sizes.append(len(completions))
+        if len(sizes) == 1:
+            # Wait until every other step attempt has handed in its result.
+            waiting = runner._completions  # pyright: ignore[reportPrivateUsage]
+            while len(waiting) < len(STAGGERED_IDS) - len(completions):
+                await anyio.sleep(0.01)
+            runs[0].kill()
+        return await write(database, completions)
+
+    monkeypatch.setattr(runner_module, "close_group_as_completed", kill_during_the_first_write)
+    with anyio.fail_after(30):
+        async with runner_task(runner) as outcome:
+            runs.append(outcome)
+    assert outcome.settled is None and outcome.error is None  # the task was cancelled
+    assert sum(sizes) == len(STAGGERED_IDS) and len(sizes) > 1
+    assert await step_states(database) == ["completed"] * len(STAGGERED_IDS)
+
+
+async def test_a_result_that_a_killed_runner_cannot_record_in_time_is_abandoned(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner's task is cancelled, and the write of the results that wait does not return.
+    The completion worker gives up after the teardown time. Each attempt whose result was not
+    recorded is then abandoned, so no row stays ``running``."""
+    monkeypatch.setattr(runner_module, "ATTEMPT_TEARDOWN_SECONDS", 1.0)
+    job = await jobs(database).create(one_early_each, {"ids": STAGGERED_IDS})
+    runner = await a_runner(database, job, one_early_each, one_early)
+    write = runner_module.close_group_as_completed
+    sizes: list[int] = []
+    runs: list[Any] = []
+
+    async def kill_then_hang(database: Database, completions: Any) -> Any:
+        sizes.append(len(completions))
+        if len(sizes) > 1:
+            await anyio.sleep_forever()
+        waiting = runner._completions  # pyright: ignore[reportPrivateUsage]
+        while len(waiting) < len(STAGGERED_IDS) - len(completions):
+            await anyio.sleep(0.01)
+        runs[0].kill()
+        return await write(database, completions)
+
+    monkeypatch.setattr(runner_module, "close_group_as_completed", kill_then_hang)
+    with anyio.fail_after(30):
+        async with runner_task(runner) as outcome:
+            runs.append(outcome)
+    assert outcome.settled is None and outcome.error is None
+    recorded, lost = sizes[0], len(STAGGERED_IDS) - sizes[0]
+    assert lost > 0
+    assert await step_states(database) == ["abandoned"] * lost + ["completed"] * recorded

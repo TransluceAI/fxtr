@@ -134,7 +134,7 @@ async function renderTable(count = 30, { sampled = true, state = {} as Partial<C
   const slices: {slice: Readonly<Record<string, KeyValue>>; anchor: string | undefined}[] = []
   const cardTables = new Store<ReadonlyMap<string, CardTableState>>(new Map(Object.keys(state).length === 0 ? [] : [['roll', {
     sliceKey: '{}', mode: 'data', filters: {}, sort: null, offset: 0, rowsShown: true, invocationFilters: {}, invocationSort: null, failedOnly: false,
-    invocationsOffset: 0, keysPick: null, ...state }]]))
+    invocationsOffset: 0, keysPick: null, modePicked: false, ...state }]]))
   const { opener, follows } = recordingOpener()
   function Level() {
     const [slice, setSlice] = useState<Readonly<Record<string, KeyValue>>>({})
@@ -484,7 +484,7 @@ it('picks an invocation in every key column at once from a value in one, and ope
     return {ok: true, json: async () => ({data: {outputPage: {type: step.type, rows: [], total: 0, offset: 0, hasMore: false}}})}
   }))
   const cardTables = new Store<ReadonlyMap<string, CardTableState>>(new Map([['roll', {
-    sliceKey: '{}', mode: 'keys', filters: {}, sort: null, offset: 0, rowsShown: true, invocationFilters: {}, invocationSort: null, failedOnly: false, invocationsOffset: 0, keysPick: null }]]))
+    sliceKey: '{}', mode: 'keys', modePicked: true, filters: {}, sort: null, offset: 0, rowsShown: true, invocationFilters: {}, invocationSort: null, failedOnly: false, invocationsOffset: 0, keysPick: null }]]))
   const { opener, follows } = recordingOpener()
   await act(async () => root.render(<LevelStateContext.Provider value={levelState({ cardTables })}>
     <OpenEntityContext.Provider value={opener}><CardTable step={step} matching={null} /></OpenEntityContext.Provider>
@@ -528,6 +528,34 @@ it('chooses a mode exactly while the table is shown: choosing the one shown hide
   expect(state()).toMatchObject({ mode: 'keys', rowsShown: true })
   await act(async () => mode[1]('invocations'))
   expect(mode[0]).toBe('invocations')
+})
+
+it("lists a workflow's invocations while its run has work left, and its data once done, until a mode is chosen", async () => {
+  const rolled = rollStep({ sampled: true })
+  const workflow = (shape: 'running' | 'done') => ({ ...rolled, kind: 'workflow' as const,
+    progress: { ...rolled.progress, glyph: { ...rolled.progress.glyph, shape } } })
+  const cardTables = new Store<ReadonlyMap<string, CardTableState>>(new Map())
+  let mode: ReturnType<typeof useCardMode> = [null, () => {}]
+  function Switch({ step }: { step: ReturnType<typeof workflow> }) {
+    mode = useCardMode(step)
+    return null
+  }
+  const show = (shape: 'running' | 'done') => act(async () => root.render(
+    <LevelStateContext.Provider value={levelState({ cardTables })}><Switch step={workflow(shape)} /></LevelStateContext.Provider>))
+  await show('running')
+  expect(mode[0]).toBe('invocations')
+  await show('done')
+  expect(mode[0]).toBe('data')
+  // Hiding the rows chooses no mode.
+  await act(async () => mode[1]('data'))
+  await show('running')
+  expect(mode[0]).toBeNull()
+  await act(async () => mode[1]('invocations'))
+  expect(mode[0]).toBe('invocations')
+  // A mode chosen stays, whatever the run's state.
+  await act(async () => mode[1]('data'))
+  await show('running')
+  expect(mode[0]).toBe('data')
 })
 
 it('steps from the lit row to the next or previous one on j and k while the table has focus', async () => {

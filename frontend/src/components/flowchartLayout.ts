@@ -203,6 +203,12 @@ export function canonicalOrder(steps: readonly StepDoc[]): StepDoc[] {
   return ordered
 }
 
+/** Everything about `steps` that `layoutLevel` reads. Two lists with the same shape get the same
+ *  layout, so a caller lays out again only when the shape changes. */
+export function layoutShape(steps: readonly StepDoc[]): string {
+  return steps.map((step) => `${step.id}:${step.name}:${step.kind}:${step.dims.join(',')}:${step.deps.join(',')}`).join('|')
+}
+
 /**
  * Lays out one level's cards, in `canonicalOrder`, so one graph is always drawn the same. With `sideInputs` false, a card that reads nothing and feeds one card
  * goes in the rank above it like any other, rather than beside it: for a level whose inputs were

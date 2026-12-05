@@ -9,6 +9,12 @@ import { cborTreeRenderers, shortName } from "../src/index";
 const entities = new Map<string, EntityData>([
   ["note1", { $type: "org.example.Note", body: "hi", n: 3n, flag: true, blob: new Uint8Array([1, 2]), tags: ["a", "b"], child: new EntityID("cfg1"), nested: { deep: null } }],
   ["cfg1", { $type: "org.example.Config", model: "m" }],
+  ["answer1", {
+    $type: "org.example.Answer",
+    raw: JSON.stringify(JSON.stringify({ id: "run-1", verdicts: [{ rule_id: "R1" }] })),
+    code: "import numpy\nprint('hi')",
+    quote: '"42"',
+  }],
 ]);
 const registry = dispatchRegistry(cborTreeRenderers);
 
@@ -30,6 +36,44 @@ describe("CborTreePanel", () => {
     const link = document.querySelector(".fxtr-view-link .link")!;
     expect(link.textContent).toBe("Config cfg1");
   });
+  it("shows a string that holds JSON as a tree, and any other string unescaped", () => {
+    const storage = atom<JsonValue>(null);
+    render(
+      <TableShellProvider registry={registry} entities={entities}>
+        <RenderEntity slot={EntityPanel} id={new EntityID("answer1")} storage={storage} />
+      </TableShellProvider>,
+    );
+    // The double-encoded answer is read twice and shown as data, with its keys as keys.
+    expect(document.querySelector(".jsonBadge")?.textContent).toBe("JSON");
+    expect(screen.getByText('"run-1"')).toBeTruthy();
+    expect(screen.getByText('"R1"')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('\\"');
+    // A string with a newline shows the newline, not an escape.
+    expect(screen.getByText((_, el) => el?.textContent === "\"import numpy\nprint('hi')\"" && el.tagName === "SPAN")).toBeTruthy();
+    // A JSON string that is not an object or a list stays a string.
+    expect(screen.getByText('""42""')).toBeTruthy();
+  });
+
+  it("highlights a string of several lines whose language a file path beside it names", () => {
+    const storage = atom<JsonValue>(null);
+    render(
+      <TableShellProvider registry={dispatchRegistry(cborTreeRenderers)} entities={new Map([["file1", {
+        $type: "org.example.Write",
+        raw: JSON.stringify({ path: "train.py", content: "import numpy as np\nyt = te['labels']" }),
+        notes: "line one\nline two",
+      }]])}>
+        <RenderEntity slot={EntityPanel} id={new EntityID("file1")} storage={storage} />
+      </TableShellProvider>,
+    );
+    const code = [...document.querySelectorAll(".str")].find((el) => el.textContent?.startsWith('"import'))!;
+    expect(code.textContent).toBe("\"import numpy as np\nyt = te['labels']\"");
+    expect(code.querySelectorAll(".syntaxToken").length).toBeGreaterThan(2);
+    expect(code.innerHTML).toContain("--shiki-dark");
+    // With no path beside it, a string of several lines stays plain.
+    const notes = [...document.querySelectorAll(".str")].find((el) => el.textContent?.startsWith('"line one'))!;
+    expect(notes.querySelectorAll(".syntaxToken")).toHaveLength(0);
+  });
+
   it("lists the root's fields with no toggle of their own", () => {
     render(
       <TableShellProvider registry={registry} entities={entities}>
@@ -49,9 +93,62 @@ describe("CborTreePanel", () => {
     const tagsToggle = screen.getByText("▾ [2]");
     fireEvent.click(tagsToggle);
     expect(screen.getByText("▸ [2]")).toBeTruthy();
-    expect(screen.queryByText('"a"')).toBeNull();
+    // Collapsed children stay in the DOM, hidden until the browser's find matches them.
+    expect(screen.getByText('"a"').closest('[hidden="until-found"]')).not.toBeNull();
     fireEvent.click(screen.getByText("▸ [2]"));
-    expect(screen.getByText('"a"')).toBeTruthy();
+    expect(screen.getByText('"a"').closest("[hidden]")).toBeNull();
+  });
+  it("opens a collapsed subtree when the browser's find matches text in it", () => {
+    const storage = atom<JsonValue>(null);
+    render(
+      <TableShellProvider registry={registry} entities={entities}>
+        <RenderEntity slot={EntityPanel} id={new EntityID("note1")} storage={storage} />
+      </TableShellProvider>,
+    );
+    fireEvent.click(screen.getByText("▾ [2]"));
+    const hidden = screen.getByText('"a"').closest('[hidden="until-found"]')!;
+    // The browser fires `beforematch` before it shows the match.
+    fireEvent(hidden, new Event("beforematch"));
+    expect(screen.getByText("▾ [2]")).toBeTruthy();
+    expect(screen.getByText('"a"').closest("[hidden]")).toBeNull();
+  });
+});
+
+describe("collapsed branches", () => {
+  const KIND = "fxtr-view-cbor-tree/panel/v1";
+
+  it("hides a collapsed branch's children where hidden=until-found is unknown", () => {
+    // jsdom reads `until-found` as plain `hidden`, as a browser without it does.
+    render(
+      <TableShellProvider registry={registry} entities={entities}>
+        <RenderEntity slot={EntityPanel} id={new EntityID("note1")} storage={atom<JsonValue>(null)} />
+      </TableShellProvider>,
+    );
+    fireEvent.click(screen.getByText("▾ [2]"));
+    const wrapper = screen.getByText('"a"').closest('[hidden="until-found"]')!;
+    expect(getComputedStyle(wrapper).display).toBe("none");
+  });
+
+  it("draws nothing, and loads no linked entity, for a branch collapsed at mount", () => {
+    const loaded: string[] = [];
+    const counting = new Map<string, EntityData>([
+      ["n", { $type: "x.N", inner: { child: new EntityID("cfg1") } }],
+      ["cfg1", { $type: "x.Config", model: "m" }],
+    ]);
+    const get = counting.get.bind(counting);
+    counting.get = (cid: string) => {
+      loaded.push(cid);
+      return get(cid);
+    };
+    render(
+      <TableShellProvider registry={registry} entities={counting}>
+        <RenderEntity slot={EntityPanel} id={new EntityID("n")} storage={atom<JsonValue>({ kind: KIND, collapsed: { inner: true } })} />
+      </TableShellProvider>,
+    );
+    expect(screen.getByText("▸ {1}")).toBeTruthy();
+    expect(loaded).not.toContain("cfg1");
+    fireEvent.click(screen.getByText("▸ {1}"));
+    expect(loaded).toContain("cfg1");
   });
 });
 

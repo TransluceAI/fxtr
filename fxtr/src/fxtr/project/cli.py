@@ -4,8 +4,11 @@ Every job, cache, and ``init`` command opens the client of the project the worki
 ``--project``) belongs to and does one thing through the client's interface: list and inspect
 jobs, run and resume them, cancel them, export and import their records, list, clear, and adopt
 into the step cache. It prints what that interface says and nothing more, so what the command line
-shows is what any client, local or remote, could show; richer inspection belongs to the viewer,
-and richer launches (inputs beyond scalars and project arrays) to launcher scripts. Some commands
+shows is what any client, local or remote, could show; richer launches (inputs beyond scalars and
+project arrays) belong to launcher scripts. The read commands (``jobs
+steps|output|invocation|code|link|open`` and ``entities show``) are the exception: they read a
+local project's database through the viewer's own reads
+(:mod:`fxtr.runner.postgres.debug_web.job_inspector`), and print one JSON object each. Some commands
 open no client: ``new`` writes a project from the template (:mod:`fxtr.project.new`), ``views
 vendor`` copies in the fxtr packages its renderers use, ``views build`` builds its renderers,
 ``view`` serves it to the viewer, and the ``remote`` and ``hub`` commands below.
@@ -37,16 +40,17 @@ ran stopped without succeeding; 2 for a refusal or a usage error; 130 when Ctrl-
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import logging
 import os
 import sys
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import anyio
 
@@ -75,18 +79,29 @@ from fxtr.project.config import (
 )
 from fxtr.project.environment import PinRefusedError
 from fxtr.project.formatting import format_adopt_report, format_age
-from fxtr.project.remotes import JOB_VISIBILITIES
+from fxtr.project.remotes import PROJECT_VISIBILITIES
 from fxtr.project.running import open_local_client, report_job_status, run_job, wait_for_job
 from fxtr.runner.cache_addresses import PatternError
+from fxtr.runner.limits import DEFAULT_STEP_LIMIT, DEFAULT_WORKERS
+
+if TYPE_CHECKING:
+    from fxtr.runner.postgres.debug_web.job_inspector import JobInspector
 
 
 class OpenClient(Protocol):
     """How a command gets its client, to enter: for the project ``project`` is in (the working
-    directory when ``None``), with the environment check on or off for its launches. The local
-    client's ``from_project`` by default; tests substitute their own."""
+    directory when ``None``), with the environment check on or off for its launches. When a
+    launch gives ``--workers``, that many processes run steps. When a launch gives
+    ``--max-concurrency``, at most that many steps run at once. The local client's
+    ``from_project`` by default; tests substitute their own."""
 
     def __call__(
-        self, project: Path | None, *, verify_environment: bool
+        self,
+        project: Path | None,
+        *,
+        verify_environment: bool,
+        workers: int = ...,
+        max_concurrency: int | None = ...,
     ) -> AbstractAsyncContextManager[ProjectClient]: ...
 
 
@@ -290,15 +305,13 @@ async def _push(open_client: OpenClient, args: argparse.Namespace) -> int:
             if args.job is None
             else await remote.job_id(args.job)
         )
-        pushed = await remote.push(client, job_id, tags=args.tag, visibility=args.visibility)
+        pushed = await remote.push(client, job_id, tags=args.tag)
         hint = pull_command(client.project, pushed)
     named = f" as {', '.join(pushed.tags)}" if pushed.tags else ""
     sent = "already on" if pushed.unchanged else "pushed to"
     # What the remote calls this push (the hub's record cid of the job, a digest on an OCI
     # registry) is the last parenthesized part of the line; a tag can hold parentheses too.
     print(f"job {job_id}: {sent} {pushed.remote}{named} ({pushed.version})")
-    if pushed.visibility is not None:
-        print(f"visibility: {pushed.visibility}")
     if pushed.url is not None:
         print(f"view it at: {pushed.url}")
     print(f"pull it with: {hint}")
@@ -383,13 +396,14 @@ async def _hub_login(open_client: OpenClient, args: argparse.Namespace) -> int:
 
 
 async def _hub_visibility(open_client: OpenClient, args: argparse.Namespace) -> int:
+    from fxtr.project.environment import LocalEnvironment
     from fxtr.project.remotes import remote_for
 
-    async with _open(open_client, args) as client:
-        remote = remote_for(client.project, client.environment, args.remote)
-        job_id = await remote.job_id(args.job)
-        await remote.set_visibility(job_id, args.visibility)
-    print(f"job {job_id}: {args.visibility} on {remote.name}")
+    # One request to the hub: the project's files name the remote, and its database has no part.
+    environment = LocalEnvironment()
+    remote = remote_for(environment.locate_project(args.project), environment, args.remote)
+    await remote.set_visibility(args.visibility)
+    print(f"the hub project of remote {remote.name!r} is {args.visibility}")
     return EXIT_OK
 
 
@@ -399,9 +413,12 @@ async def _remote_add(open_client: OpenClient, args: argparse.Namespace) -> int:
 
     root = _project_root(args)
     files.check_remote_name(root, args.name)
-    creating = (args.project_name, args.repository)
+    creating = (args.project_name, args.repository, args.git, args.read_token_stdin)
     if not args.create and (any(creating) or args.no_browser):
-        raise CommandError("--project-name, --repository, and --no-browser go with --create")
+        raise CommandError(
+            "--project-name, --repository, --git, --read-token-stdin, and --no-browser go with"
+            " --create"
+        )
     settings: dict[str, str]
     if args.kind == "oci":
         if args.url is None:
@@ -464,83 +481,188 @@ async def _refresh_environment(root: Path) -> None:
 async def _create_hub_project(root: Path, url: str, args: argparse.Namespace) -> str:
     """Make the hub project of a new hub remote, for the checkout's repository and project
     directory, and return its id. In a terminal, this function also does the steps that the hub
-    needs first: it connects this computer, and it waits while the user installs the hub's GitHub
-    App on the repository. A script gets the hub's refusal, because nobody can do those steps."""
+    needs first: it connects this computer, it asks for a private git remote's read token, and it
+    waits while the user installs the hub's GitHub App on the repository. A script gets the hub's
+    refusal, because nobody can do those steps.
+
+    A github.com URL makes a GitHub project, which the hub reads through its GitHub App. On a
+    hub that has no GitHub App, this function makes a git remote's project of the same URL.
+    ``--git`` and ``--read-token-stdin`` always make a git remote's project."""
     from fxtr.project.environment import LocalEnvironment
     from fxtr.project.remotes.hub import (
         HttpHubClient,
         HubRequestError,
-        github_repository,
+        git_clone_url,
+        hub_repository,
         hub_token,
         save_token,
     )
     from fxtr.project.remotes.hub_login import browser_login, create_project_after_install
 
     git_url, project_path = await LocalEnvironment().repository_binding(root, args.git_remote)
-    repository = args.repository or github_repository(git_url)
-    name = args.project_name or load_project_name(root)
+    source: str = args.repository or git_url
+
+    def is_url(value: str) -> bool:
+        return value.startswith(("https://", "http://"))
+
+    # A read token goes only to a git remote's project: a GitHub project reads the repository
+    # through the hub's GitHub App.
+    if args.git or args.read_token_stdin:
+        if not is_url(source):
+            raise CommandError(
+                "--git and --read-token-stdin need the repository's HTTPS clone URL: give it"
+                " with --repository"
+            )
+        repository = git_clone_url(source)
+        clone_url = None
+    else:
+        repository = hub_repository(source, explicit=bool(args.repository))
+        clone_url = git_clone_url(source) if is_url(source) and not is_url(repository) else None
+    credential: tuple[str, str] | None = None
+
+    def read_credential(value: str) -> tuple[str, str]:
+        username, sep, secret = value.rstrip("\r\n").partition(":")
+        if not sep or not username or not secret:
+            raise CommandError("Enter the read credential as username:token")
+        return username, secret
+
     in_terminal = sys.stdin.isatty()
+    credential_prompt = "Repository read credential (username:token): "
+    if args.read_token_stdin:
+        value = getpass.getpass(credential_prompt) if in_terminal else sys.stdin.readline()
+        credential = read_credential(value)
+    name = args.project_name or load_project_name(root)
     token = hub_token(url)
     if token is None and in_terminal:
         token = await browser_login(url, open_browser=not args.no_browser)
         print(f"saved the token for {url} in {save_token(url, token)}")
     client = HttpHubClient(url, "", token, remote=args.name)
-    try:
-        try:
-            project_id = await client.create_project(
-                name, repository, project_path, another=args.another
-            )
-        except HubRequestError as exc:
-            install_url = exc.details.get("install_url")
-            if not in_terminal or not isinstance(install_url, str):
+
+    async def create(another: bool) -> str:
+        """Make the project, after what the hub asks for first, where someone can do it."""
+        nonlocal repository, clone_url, credential
+        while True:
+            try:
+                return await client.create_project(
+                    name, repository, project_path, another=another, credential=credential
+                )
+            except HubRequestError as exc:
+                if exc.code == "github_not_configured":
+                    if clone_url is None:
+                        raise CommandError(
+                            "This hub has no GitHub App, so it reads repositories as git"
+                            " remotes: give --repository the repository's HTTPS clone URL"
+                        ) from exc
+                    print(f"This hub has no GitHub App: making the project of {clone_url}.")
+                    repository, clone_url = clone_url, None
+                    continue
+                if (
+                    in_terminal
+                    and credential is None
+                    and is_url(repository)
+                    and exc.code == "repository_credential_required"
+                ):
+                    credential = read_credential(getpass.getpass(credential_prompt))
+                    continue
+                install_url = exc.details.get("install_url")
+                if in_terminal and isinstance(install_url, str):
+                    return await create_project_after_install(
+                        client,
+                        name,
+                        repository,
+                        project_path,
+                        install_url,
+                        open_browser=not args.no_browser,
+                    )
                 raise
-            project_id = await create_project_after_install(
-                client,
-                name,
-                repository,
-                project_path,
-                install_url,
-                open_browser=not args.no_browser,
-            )
+
+    try:
+        project_id = await create(args.another)
     except HubRequestError as exc:
         if exc.code != "project_exists":
             raise
-        existing = await _existing_project(exc.details, url, repository, in_terminal=in_terminal)
+        existing = await _existing_project(
+            exc.details,
+            url,
+            repository,
+            in_terminal=in_terminal,
+            token_entered=credential is not None,
+        )
         if existing is not None:
             print(f"Using the existing hub project: {url}/projects/{existing}")
+            if credential is not None:
+                print(_TOKEN_NOT_SAVED.format(sharing=f"{url}/projects/{existing}/sharing"))
             return existing
-        project_id = await client.create_project(name, repository, project_path, another=True)
+        project_id = await create(True)
     print(f"Created the hub project {name!r} of {repository}: {url}/projects/{project_id}")
     return project_id
 
 
+_TOKEN_NOT_SAVED = (
+    "The read token you entered was not saved: the hub keeps a token only with a project it"
+    " makes. If pushes to the project are refused for its read token, a project admin sets"
+    " the token on the project's sharing page: {sharing}"
+)
+
+
 async def _existing_project(
-    details: Mapping[str, object], url: str, repository: str, *, in_terminal: bool
+    details: Mapping[str, object],
+    url: str,
+    repository: str,
+    *,
+    in_terminal: bool,
+    token_entered: bool,
 ) -> str | None:
     """The project to use when the repository has a project for this directory already, or
     ``None`` to make another one. A project cannot be deleted, so this asks first.
 
     Args:
-        details: The details of the hub's ``project_exists`` refusal, which name the projects.
+        details: The details of the hub's ``project_exists`` refusal. ``projects`` lists the
+            projects the caller can read, and ``others`` counts the ones it cannot see.
+        token_entered: Whether the person gave a read token, which the hub does not keep for a
+            project that exists.
 
     Raises:
-        CommandError: Outside a terminal, where nobody can answer, or if the input ends.
+        CommandError: Outside a terminal, where nobody can answer, if the input ends, or if the
+            person stops in place of making another project.
     """
     projects = [
         (str(project["id"]), str(project["name"]))
         for project in cast(list[dict[str, object]], details.get("projects", []))
     ]
-    listing = "\n".join(
+    others = details.get("others", 0)
+    lines = [
         f"  {number}  {name}  {url}/projects/{project_id}"
         for number, (project_id, name) in enumerate(projects, start=1)
-    )
-    heading = f"{repository} already has a hub project for this directory:\n{listing}"
+    ]
+    if isinstance(others, int) and others > 0:
+        lines.append(
+            f"  {others} other project you can't see also uses this directory"
+            if others == 1
+            else f"  {others} other projects you can't see also use this directory"
+        )
+    heading = f"{repository} already has a hub project for this directory:\n" + "\n".join(lines)
     if not in_terminal:
+        use = "Use one with --project-id ID, or pass" if projects else "Pass"
+        not_saved = (
+            " The read token was not saved: a project admin sets it on the project's sharing"
+            f" page, {url}/projects/ID/sharing."
+            if token_entered and projects
+            else ""
+        )
         raise CommandError(
-            f"{heading}\nUse one with --project-id ID, or pass --another to make another project."
-            " A project cannot be deleted."
+            f"{heading}\n{use} --another to make another project. A project cannot be deleted."
+            + not_saved
         )
     print(f"{heading}\nA project cannot be deleted, so another one stays.", file=sys.stderr)
+    if not projects:
+        answer = await _ask(
+            "Type `another` to make another project, or press Enter to stop: ",
+            "no project made",
+        )
+        if answer == "another":
+            return None
+        raise CommandError("no project made")
     while True:
         answer = await _ask(
             "Use which one? A number, or `another` to make another project [1]: ",
@@ -741,9 +863,28 @@ async def _view(open_client: OpenClient, args: argparse.Namespace) -> int:
 
 async def _jobs_list(open_client: OpenClient, args: argparse.Namespace) -> int:
     async with _open(open_client, args) as client:
-        for job in await client.list_jobs(limit=args.limit):
+        if args.workflow is None:
+            jobs = list(await client.list_jobs(limit=args.limit))
+        else:
+            jobs = [j for j in await client.list_jobs() if j.workflow_name == args.workflow]
+            jobs = jobs[: args.limit]
+    if args.json:
+        print(_json({"jobs": [_job_json(job) for job in jobs]}))
+    else:
+        for job in jobs:
             print(_job_line(job))
     return EXIT_OK
+
+
+def _job_json(job: JobSummary) -> dict[str, str]:
+    """A job in a listing, as ``fxtr jobs list --json`` prints it."""
+    return {
+        "id": str(job.job_id),
+        "workflow": job.workflow_name,
+        "root": job.root,
+        "created_at": job.created_at.isoformat(timespec="seconds"),
+        "state": job.state,
+    }
 
 
 def _job_line(job: JobSummary) -> str:
@@ -758,6 +899,185 @@ async def _jobs_status(open_client: OpenClient, args: argparse.Namespace) -> int
         handle = await client.job(job_id)
         await report_job_status(client, await handle.status())
     return EXIT_OK
+
+
+# ---- reading a job's steps, outputs, entities, and links ----
+
+
+async def _jobs_steps(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = str(_job_id(args.job))
+    keys = _keys(args.key)
+    answer = await _inspect(
+        open_client, args, lambda inspector: inspector.list_steps(job, args.workflow_path, keys)
+    )
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _jobs_output(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = str(_job_id(args.job))
+    keys = _keys(args.key)
+    filters = [_contains(text) for text in args.contains]
+    answer = await _inspect(
+        open_client,
+        args,
+        lambda inspector: inspector.read_step_output(
+            job, args.step_path, keys, filters, args.offset, args.limit
+        ),
+    )
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _jobs_invocation(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = str(_job_id(args.job))
+    keys = _keys(args.key)
+    answer = await _inspect(
+        open_client, args, lambda inspector: inspector.read_invocation(job, args.step_path, keys)
+    )
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _jobs_code(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = str(_job_id(args.job))
+    keys = _keys(args.key)
+    answer = await _inspect(
+        open_client, args, lambda inspector: inspector.read_step_code(job, args.step_path, keys)
+    )
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _jobs_link(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = str(_job_id(args.job))
+    try:
+        panels = json.loads(args.panels)
+    except json.JSONDecodeError as exc:
+        raise CommandError(f"PANELS is not JSON: {exc}") from None
+    if isinstance(panels, dict):
+        panels = [panels]
+    if not isinstance(panels, list) or not all(isinstance(p, dict) for p in panels):
+        raise CommandError("PANELS is a JSON object, or a list of them, one for each panel")
+    answer = await _inspect(
+        open_client, args, lambda inspector: inspector.make_viewer_link(job, panels)
+    )
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _jobs_open(open_client: OpenClient, args: argparse.Namespace) -> int:
+    answer = await _inspect(open_client, args, lambda inspector: inspector.open_in_viewer(args.url))
+    print(_json(answer))
+    return EXIT_OK
+
+
+async def _entities_show(open_client: OpenClient, args: argparse.Namespace) -> int:
+    job = None if args.job is None else str(_job_id(args.job))
+    if args.as_prompt_text and args.field_path:
+        raise CommandError("--field-path reads a field as JSON: leave it out with --as-prompt-text")
+    answer = await _inspect(
+        open_client,
+        args,
+        lambda inspector: inspector.read_entity(
+            args.cid, args.field_path, args.as_prompt_text, job
+        ),
+    )
+    if not args.as_prompt_text:
+        print(_json(answer))
+        return EXIT_OK
+    # What the labels mean, then the labelled text itself, so that `grep -n` finds a line and
+    # its label together. What the answer says beside the text goes to stderr.
+    if "instructions" in answer:
+        print(answer["instructions"])
+        print()
+    print(answer["text"])
+    for name in ("citation_format", "link", "note"):
+        if name in answer:
+            print(f"{name}: {answer[name]}", file=sys.stderr)
+    return EXIT_OK
+
+
+async def _inspect(
+    open_client: OpenClient,
+    args: argparse.Namespace,
+    ask: Callable[[JobInspector], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Open the project's job inspector, and ask it one thing.
+
+    If no viewer runs for the project, this function says so on stderr: the answer's links open
+    only once a viewer runs.
+
+    Args:
+        open_client: How the command gets its client.
+        args: The command's arguments.
+        ask: A function that takes the inspector and asks it one thing.
+
+    Returns:
+        The inspector's answer.
+
+    Raises:
+        CommandError: If fxtr's debug-web extra is missing, the client is not a local one, or
+            the inspector cannot answer.
+    """
+    try:
+        from fxtr.runner.postgres.client import LocalProjectClient
+        from fxtr.runner.postgres.debug_web.job_inspector import (
+            JobInspectorError,
+            open_job_inspector,
+        )
+    except ModuleNotFoundError as exc:
+        raise CommandError(
+            f"reading jobs needs fxtr's debug-web extra (fxtr[debug-web]): {exc}"
+        ) from None
+    async with _open(open_client, args) as client:
+        if not isinstance(client, LocalProjectClient):
+            raise CommandError("reading a job's steps needs the project's own database")
+        async with open_job_inspector(client) as inspector:
+            try:
+                answer = await ask(inspector)
+            except JobInspectorError as exc:
+                raise CommandError(str(exc)) from None
+            if await inspector.find_viewer_url() is None:
+                print(
+                    "fxtr: no viewer is running for this project: start one with"
+                    " `uv run fxtr view` to open these links",
+                    file=sys.stderr,
+                )
+    return answer
+
+
+def _json(answer: Any) -> str:
+    """An answer as one line of JSON. Characters that are not ASCII stay as they are."""
+    return json.dumps(answer, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _keys(given: Sequence[str]) -> dict[str, Any]:
+    """The ``--key DIM=VALUE`` flags, by dim. A value is read as the viewer's URL reads a param:
+    JSON when it parses as JSON, and otherwise a string. So ``3`` is a number, and ``'"3"'`` is
+    the string."""
+    keys: dict[str, Any] = {}
+    for text in given:
+        dim, sep, value = text.partition("=")
+        if not sep or not dim:
+            raise CommandError(f"a key is DIM=VALUE, not {text!r}")
+        try:
+            keys[dim] = json.loads(value)
+        except json.JSONDecodeError:
+            keys[dim] = value
+    return keys
+
+
+def _contains(text: str) -> dict[str, str]:
+    """One ``--contains NAME=TEXT`` flag, as a filter of output rows. ``NAME`` is a dim, or a
+    top-level field of the row's value written with a dot (``.verdict``). An empty ``NAME``
+    matches the whole value."""
+    name, sep, value = text.partition("=")
+    if not sep:
+        raise CommandError(f"a filter is NAME=TEXT, not {text!r}")
+    if name == "" or name.startswith("."):
+        return {"field_path": name, "contains": value}
+    return {"dim": name, "contains": value}
 
 
 # ---- plumbing ----
@@ -802,6 +1122,22 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only print the job's link in the project's running viewer, without showing it in the"
         " viewer's open tabs or a new one",
+    )
+    launch.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="run step bodies in N worker processes, each with its own interpreter, to use more"
+        f" than one core; workflow bodies stay in this process (default: {DEFAULT_WORKERS})",
+    )
+    launch.add_argument(
+        "--max-concurrency",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="run at most N of the job's steps at once, in all workers together (default:"
+        f" {DEFAULT_STEP_LIMIT})",
     )
     launch.add_argument(
         "--overwrite-cache-conflicts",
@@ -849,10 +1185,15 @@ def _parser() -> argparse.ArgumentParser:
     jobs_list.add_argument(
         "--limit", type=_positive_int, metavar="N", help="only the newest N jobs (default: all)"
     )
+    jobs_list.add_argument("--workflow", metavar="NAME", help="only jobs of this root workflow")
+    jobs_list.add_argument(
+        "--json", action="store_true", help="print the jobs as one JSON object, not lines"
+    )
     jobs_list.set_defaults(command=_jobs_list)
     status = jobs_commands.add_parser("status", parents=[common], help="where a job is")
     status.add_argument("job", help="the job's id")
     status.set_defaults(command=_jobs_status)
+    _add_read_commands(jobs_commands, commands, common)
     cancel = jobs_commands.add_parser(
         "cancel",
         parents=[common],
@@ -1089,13 +1430,6 @@ def _parser() -> argparse.ArgumentParser:
     push.add_argument(
         "--tag", action="append", default=[], help="a tag to set; give it again for more tags"
     )
-    push.add_argument(
-        "--visibility",
-        choices=JOB_VISIBILITIES,
-        help="on a hub: shared: the project's readers; private: you; public: anyone. A new job"
-        " is shared unless this is given. A job pushed before keeps its visibility unless this"
-        " is given",
-    )
     push.set_defaults(command=_push)
     pull = commands.add_parser(
         "pull",
@@ -1173,20 +1507,175 @@ def _parser() -> argparse.ArgumentParser:
     visibility = hub_commands.add_parser(
         "visibility",
         parents=[common],
-        help="change who may read a job pushed to a hub",
-        description="Change who may read a job pushed to a hub: shared with the repository's"
-        " readers, private to its owner, or public. Its owner may set any; a project admin"
-        " may make it shared or public.",
+        help="change who reads a hub remote's project",
+        description="Change who reads the hub project of a remote, and every job pushed to it:"
+        " private (only people who have been given access) or public (anyone, signed in or not)."
+        " Only a project admin can change it.",
     )
-    visibility.add_argument(
-        "job", help="the job's id, or owner/repo/<job-id> for this checkout's repository"
-    )
-    visibility.add_argument("visibility", choices=JOB_VISIBILITIES)
+    visibility.add_argument("visibility", choices=PROJECT_VISIBILITIES)
     visibility.add_argument(
         "--remote", help="the hub remote (the default remote, or the only one, if omitted)"
     )
     visibility.set_defaults(command=_hub_visibility)
     return parser
+
+
+_KEY_HELP = (
+    "a dimension's value, as DIM=VALUE: it picks an invocation of a mapped step or workflow"
+    " (repeat it for each dimension). VALUE is JSON when it parses as JSON, else a string:"
+    " model=sonnet, prompt=3, run='\"341894\"'"
+)
+
+
+def _add_read_commands(
+    jobs_commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    parent_commands: argparse._SubParsersAction[argparse.ArgumentParser],
+    common: argparse.ArgumentParser,
+) -> None:
+    """The commands that read a job's steps, outputs, and entities, and link to them in the
+    viewer: ``fxtr jobs steps|output|invocation|code|link|open`` and ``fxtr entities show``.
+    Each prints one JSON object. They read the project's database through the viewer's
+    resolvers (:mod:`fxtr.runner.postgres.debug_web.job_inspector`), so they need the
+    debug-web extra."""
+
+    def job_and_step(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("job", help="the job's full id, from `fxtr jobs list`")
+        parser.add_argument(
+            "step_path",
+            metavar="STEP_PATH",
+            help="the step's path from the root workflow, such as /judge or /outer/judge",
+        )
+
+    steps = jobs_commands.add_parser(
+        "steps",
+        parents=[common],
+        help="the steps of one of a job's workflows",
+        description="Print the steps of one workflow of a job, as JSON: each step's path, kind,"
+        " function, dims, counts by state, and most common failures, and a link to the workflow"
+        " in the viewer. For the root workflow, also the job's inputs.",
+    )
+    steps.add_argument("job", help="the job's full id, from `fxtr jobs list`")
+    steps.add_argument(
+        "workflow_path",
+        metavar="WORKFLOW_PATH",
+        nargs="?",
+        default="/",
+        help="the workflow's path from the root: / (the default) is the root workflow, /outer a"
+        " workflow step inside it",
+    )
+    steps.add_argument("--key", action="append", default=[], metavar="DIM=VALUE", help=_KEY_HELP)
+    steps.set_defaults(command=_jobs_steps)
+
+    output = jobs_commands.add_parser(
+        "output",
+        parents=[common],
+        help="the values a step returned",
+        description="Print a step's return values as JSON, not its logs: one row for each"
+        " invocation the keys select, each with its keys, its value, and a viewer link. STEP_PATH"
+        ' / reads the root workflow\'s return. An entity reference is {"/": cid}: read it with'
+        " `fxtr entities show`.",
+    )
+    job_and_step(output)
+    output.add_argument("--key", action="append", default=[], metavar="DIM=VALUE", help=_KEY_HELP)
+    output.add_argument(
+        "--contains",
+        action="append",
+        default=[],
+        metavar="NAME=TEXT",
+        help="keep the rows whose NAME contains TEXT. NAME is a dimension, or a top-level field"
+        " of the row's value written with a dot (.verdict). An empty NAME matches the whole"
+        " value. Repeat it to keep the rows that match every filter",
+    )
+    output.add_argument("--offset", type=int, default=0, metavar="N", help="skip the first N rows")
+    output.add_argument(
+        "--limit", type=_positive_int, default=25, metavar="N", help="the most rows (default: 25)"
+    )
+    output.set_defaults(command=_jobs_output)
+
+    invocation = jobs_commands.add_parser(
+        "invocation",
+        parents=[common],
+        help="one call of a step: its state, logs, inputs, and output",
+        description="Print one invocation of a step as JSON: its state, its attempt (error and"
+        " traceback, when and at which commit it ran), its log lines, its request (the inputs it"
+        " was called with), its output, and a viewer link. Give a --key for every dimension of"
+        " the step and of the mapped workflows on the way.",
+    )
+    job_and_step(invocation)
+    invocation.add_argument(
+        "--key", action="append", default=[], metavar="DIM=VALUE", help=_KEY_HELP
+    )
+    invocation.set_defaults(command=_jobs_invocation)
+
+    code = jobs_commands.add_parser(
+        "code",
+        parents=[common],
+        help="the source code of a step's function, as the job ran it",
+        description="Print the source code of a step's function as JSON, as the job ran it: the"
+        " file, the lines, the commit, and the code where the repository is here.",
+    )
+    job_and_step(code)
+    code.add_argument("--key", action="append", default=[], metavar="DIM=VALUE", help=_KEY_HELP)
+    code.set_defaults(command=_jobs_code)
+
+    link = jobs_commands.add_parser(
+        "link",
+        parents=[common],
+        help="a viewer URL that opens panels of a job",
+        description="Print a viewer URL that opens panels of a job, to cite with, as JSON. PANELS"
+        " is a JSON object or a list of them, each one panel that opens beside the one before"
+        ' it: {"step_path": "/judge", "keys": {...}, "field_path": ".output.quote", "view":'
+        ' ...} for a step, one invocation, or a field; {"cid": ..., "field_path": ...,'
+        ' "address_in_entity": "T0B31L30", "citation_format": ...} for a stored entity at a'
+        ' cited place; {"code": "/judge"} for a step\'s function; {"experiment": true} for the'
+        " experiment's description. A step or cid panel can take \"params\" for the entity's own"
+        " view, as its renderer declares them. Every panel is checked against the job.",
+    )
+    link.add_argument("job", help="the job's full id, from `fxtr jobs list`")
+    link.add_argument("panels", metavar="PANELS", help="the panels, as JSON")
+    link.set_defaults(command=_jobs_link)
+
+    open_ = jobs_commands.add_parser(
+        "open",
+        parents=[common],
+        help="show a viewer URL in the viewer's open tabs",
+        description="Show a viewer URL from `fxtr jobs link` in the project's running viewer:"
+        " its open tabs show the linked workflow and panels, or a new browser tab opens when no"
+        " tab is open.",
+    )
+    open_.add_argument("url", help="a URL from `fxtr jobs link` or another fxtr command")
+    open_.set_defaults(command=_jobs_open)
+
+    entities = parent_commands.add_parser(
+        "entities", parents=[common], help="read the entities a project's jobs stored"
+    )
+    entities_commands = entities.add_subparsers(required=True, metavar="command")
+    show = entities_commands.add_parser(
+        "show",
+        parents=[common],
+        help="a stored entity, as JSON or as the text a judge reads",
+        description="Print a stored entity as JSON, or one field of it. With --as-prompt-text,"
+        " print it as the text a judge reads instead: a transcript or an agent run with each"
+        " block and line labelled (B3, L4, T0B3), the labels to cite with `fxtr jobs link`.",
+    )
+    show.add_argument("cid", help='the entity\'s cid, as an entity reference {"/": cid} gives it')
+    show.add_argument(
+        "--field-path",
+        default="",
+        metavar="PATH",
+        help="a field of the entity, such as .messages[2].content",
+    )
+    show.add_argument(
+        "--as-prompt-text",
+        action="store_true",
+        help="print the labelled text a judge reads, not JSON, after the text that explains"
+        " its labels",
+    )
+    show.add_argument(
+        "--job",
+        help="the job's full id: with it, the answer has the entity's viewer link",
+    )
+    show.set_defaults(command=_entities_show)
 
 
 def _remote_parser(
@@ -1239,7 +1728,19 @@ def _remote_parser(
     )
     add.add_argument(
         "--repository",
-        help="with --create: the repository, owner/name (from the git remote's URL if omitted)",
+        help="with --create: HTTPS clone URL or GitHub owner/name (defaults to the git remote)",
+    )
+    add.add_argument(
+        "--git",
+        action="store_true",
+        help="with --create: make the project of the HTTPS clone URL as a git remote, even for"
+        " a github.com repository, which otherwise uses the hub's GitHub App where the hub has one",
+    )
+    add.add_argument(
+        "--read-token-stdin",
+        action="store_true",
+        help="with --create: read username:token for a private git remote from standard input;"
+        " implies --git",
     )
     add.add_argument(
         "--no-browser",
@@ -1297,7 +1798,15 @@ def _configure_logging(verbosity: int) -> None:
 def _open(
     open_client: OpenClient, args: argparse.Namespace
 ) -> AbstractAsyncContextManager[ProjectClient]:
-    return open_client(args.project, verify_environment=not getattr(args, "no_verify", False))
+    verify_environment = not getattr(args, "no_verify", False)
+    # Only the options a launch gives are passed, so that a command with neither opens the client
+    # with the opener's own defaults.
+    options: dict[str, int] = {}
+    if (workers := getattr(args, "workers", None)) is not None:
+        options["workers"] = workers
+    if (max_concurrency := getattr(args, "max_concurrency", None)) is not None:
+        options["max_concurrency"] = max_concurrency
+    return open_client(args.project, verify_environment=verify_environment, **options)
 
 
 class _ProjectArray:

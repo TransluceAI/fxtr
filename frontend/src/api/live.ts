@@ -138,8 +138,8 @@ const overviews = new Map<string, Keyed<OverviewSnapshot> & { pathname: string }
 /** An overview as fetched: `receivedAt` is this browser's time when it arrived (`Date.now()`). Every
  *  fetch is also recorded with `recordFinishes`, changed or not, so the gap between two fetches is
  *  known. */
-async function fetchOverviewSnapshot(jobId: string, pathname: string, previous?: LevelOverview): Promise<OverviewSnapshot> {
-  const invocation = await fetchOverview(jobId, pathname, previous)
+async function fetchOverviewSnapshot(jobId: string, pathname: string, previous?: LevelOverview, signal?: AbortSignal): Promise<OverviewSnapshot> {
+  const invocation = await fetchOverview(jobId, pathname, previous, signal)
   const receivedAt = Date.now()
   recordFinishes(jobId, invocation, receivedAt)
   return { invocation, version: invocation.version, receivedAt }
@@ -179,34 +179,45 @@ export function invocationEntry(jobId: string, pathname: string): Entry<Invocati
 
 /** Payload-free records used by the trace; custom renderers retain the full invocation entry. */
 export function overviewEntry(jobId: string, pathname: string): Entry<OverviewSnapshot> {
-  const key = invocationKey(jobId, pathname)
-  let found = overviews.get(key)
+  let found = overviews.get(invocationKey(jobId, pathname))
   if (!found) {
-    const entry = new Entry<OverviewSnapshot>()
-    found = { jobId, pathname, entry }
-    overviews.set(key, found)
-    startLoad(entry, () => fetchOverviewSnapshot(jobId, pathname))
+    found = addOverview(jobId, pathname)
+    startLoad(found.entry, () => fetchOverviewSnapshot(jobId, pathname))
   }
   return found.entry
+}
+
+/** Add a pending record for an overview to the store, and return it. */
+function addOverview(jobId: string, pathname: string) {
+  const found = { jobId, pathname, entry: new Entry<OverviewSnapshot>() }
+  overviews.set(invocationKey(jobId, pathname), found)
+  return found
 }
 
 /**
  * An invocation's overview for a reader outside the job's view (the job picker's preview), read
  * through the store, so that opening the job finds it loaded. Existing entries are revalidated:
  * even a settled invocation may have resumed while unwatched. A successful read publishes into
- * the same entry, including when retrying a failed first load.
+ * the same entry, including when retrying a failed first load. If the store has no entry, the
+ * read adds one only when it ends: with the overview, or with the error of a failed request.
+ *
+ * Args:
+ *   signal: Aborts the read. The call then rejects at once. The request stops only when no other
+ *     caller waits on it (`gql` joins the callers of one request). The job's view loads with no
+ *     signal, so a first load that the view shares runs on.
  */
-export async function readOverview(jobId: string, pathname: string): Promise<LevelOverview> {
-  const entry = overviewEntry(jobId, pathname)
-  const state = entry.state
-  if (state.status === 'pending') {
-    await state.promise
-    const loaded = entry.state
-    if (loaded.status === 'ready') return loaded.value.invocation
-    if (loaded.status === 'error') throw loaded.error
+export async function readOverview(jobId: string, pathname: string, signal?: AbortSignal): Promise<LevelOverview> {
+  const key = invocationKey(jobId, pathname)
+  let snapshot: OverviewSnapshot
+  try {
+    // A first load in flight sends the same request, so `gql` joins it, and both publish the result.
+    snapshot = await fetchOverviewSnapshot(jobId, pathname, overviews.get(key)?.entry.value?.invocation, signal)
+  } catch (error) {
+    if (!signal?.aborted && !overviews.has(key)) addOverview(jobId, pathname).entry.fail(error)
+    throw error
   }
-  const snapshot = await fetchOverviewSnapshot(jobId, pathname, entry.value?.invocation)
-  entry.publish(snapshot)
+  const found = overviews.get(key) ?? addOverview(jobId, pathname)
+  found.entry.publish(snapshot)
   kick()
   return snapshot.invocation
 }

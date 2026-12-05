@@ -17,6 +17,8 @@ import { PathMissingContext, PathValue } from './PathValue'
 import { panelBase } from '../lib/linkBase'
 import { EntityPanel } from '../views/EntityPanel'
 import { useKeepScroll } from '../lib/keepScroll'
+import { useStoreSelector } from '../lib/store'
+import { cx } from '../lib/cx'
 import styles from './DetailPane.module.css'
 
 interface Props {
@@ -34,18 +36,30 @@ interface Props {
  * Links inside follow from this panel (`OpenEntityContext`), and its contents read its bindings as
  * their slice, and the level of the node it shows as theirs; a pick made inside (a slice control)
  * sets them (`ColumnsState.setBindings`).
+ *
+ * A pointer down or a keyboard focus anywhere in it makes it the active panel
+ * (`ColumnsState.activePanelId`), which a browser find shortcut searches. The active panel draws a
+ * ring.
  */
 /** Whether the view a panel shows autoscrolls: true for an entity opened at params, such as a
- *  transcript opened at a cited message, whose view scrolls to that message. The panel must not
- *  put the old scroll position back then (`useKeepScroll`), since that would undo the view's own
- *  scroll. */
+ *  transcript opened at a cited message, whose view scrolls to that message, by its cid or at a
+ *  step's output. The panel must not put the old scroll position back then (`useKeepScroll`),
+ *  since that would undo the view's own scroll. */
 export function viewAutoscrolls(resolution: Resolution): boolean {
-  return resolution.target?.kind === 'entity' && Object.keys(resolution.viewParams).length > 0
+  const kind = resolution.target?.kind
+  return (kind === 'entity' || kind === 'value') && Object.keys(resolution.viewParams).length > 0
 }
 
 export function DetailPane({ jobId, panel, columns, run }: Props) {
   const level = useLevelState()
   const state = columns.stateOf(panel.id)
+  const active = useStoreSelector(columns.activePanelId, (id) => id === panel.id)
+  const activate = () => columns.activePanelId.set(panel.id)
+  // Only keyboard focus: a menu that closes returns focus to its trigger in this panel, and must
+  // not take the active panel from the panel the reader just clicked.
+  const activateOnKeyboardFocus = (event: React.FocusEvent) => {
+    if (focusIsVisible(event.target)) activate()
+  }
   const { resolution, address } = state
   const opener = useMemo<EntityOpener>(
     () => ({
@@ -87,7 +101,8 @@ export function DetailPane({ jobId, panel, columns, run }: Props) {
   return (
     <LevelStateContext.Provider value={panelState}>
       <OpenEntityContext.Provider value={opener}>
-        <div className="detail" ref={rootRef}>
+        <div className={cx('detail', active && styles.isActive)} ref={rootRef}
+          onPointerDownCapture={activate} onFocusCapture={activateOnKeyboardFocus}>
           <PanelHead panel={panel} columns={columns} onView={setStepView} />
           {/* Hidden rather than unmounted while collapsed, so the body keeps its state. */}
           <div style={{ display: panel.collapsed ? 'none' : 'contents' }}>
@@ -114,6 +129,16 @@ export function DetailPane({ jobId, panel, columns, run }: Props) {
       </OpenEntityContext.Provider>
     </LevelStateContext.Provider>
   )
+}
+
+/** Whether `target` has keyboard focus (`:focus-visible`). An environment that does not know the
+ *  selector counts every focus. */
+function focusIsVisible(target: EventTarget): boolean {
+  try {
+    return target instanceof Element && target.matches(':focus-visible')
+  } catch {
+    return true
+  }
 }
 
 /** A value kept at one identity while it stays equal (as JSON), for a value derived afresh each
@@ -181,7 +206,7 @@ function TargetBody({ jobId, target, params, run, onEntityView }: {
     case 'node':
       return <StepPanel jobId={jobId} step={target.step} inputs={target.inputs} view={target.view} params={params} />
     case 'value':
-      return <StepPanel jobId={jobId} step={target.step} path={target.path} valueView={target.view} />
+      return <StepPanel jobId={jobId} step={target.step} path={target.path} valueView={target.view} params={params} />
     case 'run':
       return (
         <div className="detail-scroll">

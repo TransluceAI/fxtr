@@ -7,9 +7,10 @@ request shaping and typed event parsing are bypassed (its base client ``post`` u
 raw-response header returns the untouched ``httpx2.Response``), and its retries are off per
 request (retry policy belongs to the caller, see ``generate_with_retries``).
 
-Requests always stream; ``generate`` is ``generate_with_events`` with no callback. Failures are
-returned as ``ModelCallFailure`` data, never raised. Rendering and parsing rules are documented
-on the codec (``behaviors.implementations.dialects.anthropic_messages``).
+Requests stream, except from ``generate`` on an instance built with ``stream_in_generate=False``,
+which asks for one whole response. Failures are returned as ``ModelCallFailure`` data, never raised.
+Rendering and parsing rules are documented on the codec
+(``behaviors.implementations.dialects.anthropic_messages``).
 
 One request option of the API itself, applied to every generated request (forwarded requests go
 out as the harness sent them): ``final_block_cache_control`` puts that breakpoint on the request's
@@ -119,7 +120,13 @@ class AnthropicMessagesAPI:
 
     Attributes are fixed at construction: the model, the client (or the credentials to build
     one), the ``max_tokens`` used when a request's sampling params don't specify one (the API
-    requires a value), and the request option described in the module docstring.
+    requires a value), the request option described in the module docstring, and
+    ``stream_in_generate``.
+
+    ``stream_in_generate`` sets whether ``generate`` receives the model's response as a stream.
+    A stream costs more CPU per call, because each event arrives in its own network read. A plain
+    request waits for the whole response under one read timeout (600 s by default in the SDK
+    client), so a long call can time out. ``generate_with_events`` always streams.
 
     One thing is learned from the provider: the spelling of thinking off the model takes. The
     codec renders the canonical `disabled`; if the API answers with its instruction to send
@@ -138,10 +145,12 @@ class AnthropicMessagesAPI:
         base_url: str | None = None,
         default_max_tokens: int = 16384,
         final_block_cache_control: CacheControl | None = None,
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
         self._model = model
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=0)
         require_supported_client(self._client, AsyncAnthropic)
@@ -172,7 +181,7 @@ class AnthropicMessagesAPI:
     async def generate(self, request: ModelRequest) -> ModelResponse | ModelCallFailure:
         """See `ModelAPI.generate`. The request's `adaptation_policy` decides what adapting it to
         the dialect may change."""
-        return await self.generate_with_events(request, _noop_callback)
+        return await self._call(request, _noop_callback, streaming=self._stream_in_generate)
 
     async def generate_with_events(
         self,
@@ -180,6 +189,11 @@ class AnthropicMessagesAPI:
         callback: StreamEventCallback,
     ) -> ModelResponse | ModelCallFailure:
         """See `StreamingModelAPI.generate_with_events`."""
+        return await self._call(request, callback, streaming=True)
+
+    async def _call(
+        self, request: ModelRequest, callback: StreamEventCallback, *, streaming: bool
+    ) -> ModelResponse | ModelCallFailure:
         if self._final_block_cache_control is not None:
             request = with_final_block_breakpoint(request, self._final_block_cache_control)
         return await call_and_decode(
@@ -189,6 +203,7 @@ class AnthropicMessagesAPI:
             request=request,
             options_type=FinalRequestOptions,
             callback=callback,
+            streaming=streaming,
             workarounds=self._workarounds,
         )
 
@@ -222,9 +237,11 @@ class AnthropicMessagesProvider:
         base_url: str | None = None,
         default_max_tokens: int = 16384,
         final_block_cache_control: CacheControl | None = None,
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=0)
         require_supported_client(self._client, AsyncAnthropic)
@@ -245,6 +262,7 @@ class AnthropicMessagesProvider:
                 client=self._client,
                 default_max_tokens=self._default_max_tokens,
                 final_block_cache_control=self._final_block_cache_control,
+                stream_in_generate=self._stream_in_generate,
             )
             self._apis[model_id] = api
         return api

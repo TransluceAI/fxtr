@@ -2,12 +2,14 @@ import { Suspense, useState, type ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { unwrap, useInvocation, type EntityID, type InvocationRecord, type Spawn } from 'fxtr-view'
 import { fetchOutputPage, useQuery } from '../api/browse'
-import { retryAndReset } from '../api/live'
+import { retryAndReset, useLevel } from '../api/live'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { InvocationProvenance, InvocationStatusLine } from '../components/InvocationInfo'
+import { ProgressLine } from '../components/ProgressLine'
+import { StateGlyph } from '../components/StateGlyph'
 import { StepPinPreview } from '../components/StepPreview'
 import { Loading, Problem } from '../components/Status'
-import { isLive, runStateOf } from '../lib/progress'
+import { isLive, runStateOf, runStatusWords } from '../lib/progress'
 import { structFields, typeLabel } from '../model/schema'
 import { cx } from '../lib/cx'
 import { useLevelOpener } from '../lib/openLevel'
@@ -36,7 +38,9 @@ export interface InvocationValues {
  * - its status line (`InvocationStatusLine`), and its provenance under it as fine print
  *   (`InvocationProvenance`);
  * - its inputs by argument name, each a row (its type and row count) that expands to the value;
- * - for a workflow, the runs its body made with how many of their spawns have produced something;
+ * - for a workflow, the runs its body made, each as its card draws it (`Runs`): its state glyph, its
+ *   name, which goes to its card in the trace, how far it has got, and its progress line while work
+ *   is left;
  * - its output, last since it is the longest: the value (through `values`, or its result's
  *   entity); while it is queued or running, a step's live preview, else a sketch of its shape from
  *   the output's schema; its error when it failed; and under the error, or in the output's place
@@ -62,7 +66,7 @@ function Body({ spawn, values }: { spawn: Spawn; values: InvocationValues | unde
       <div className={styles.about}>
         <InvocationStatusLine spawn={spawn} />
         <InvocationProvenance spawn={spawn} />
-        {spawn.ref.kind === 'workflow' && <OpenInTrace pathname={spawn.ref.pathname} />}
+        {spawn.ref.kind === 'workflow' && <OpenWorkflowTrace pathname={spawn.ref.pathname} />}
       </div>
       {inputs.length > 0 && (
         <section className={styles.section}>
@@ -72,24 +76,8 @@ function Body({ spawn, values }: { spawn: Spawn; values: InvocationValues | unde
           </div>
         </section>
       )}
-      {record.children.length > 0 && (
-        <section className={styles.section}>
-          <h3 className={styles.heading}>Runs</h3>
-          <dl className="kv kv-args">
-            {record.children.map((run) => (
-              <div key={run.nodeName} className="kv-pair">
-                <dt>{run.nodeName}</dt>
-                <dd>
-                  <span className="code-method">{run.name}</span>
-                  <span className={styles.dim}>
-                    {' · '}
-                    {run.spawns.filter((s) => s.output !== null).length} / {run.spawns.length} spawns done
-                  </span>
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </section>
+      {spawn.ref.kind === 'workflow' && record.children.length > 0 && (
+        <Runs jobId={spawn.ref.jobId} pathname={spawn.ref.pathname} />
       )}
       <section className={styles.section}>
         <h3 className={styles.heading}>
@@ -102,13 +90,55 @@ function Body({ spawn, values }: { spawn: Spawn; values: InvocationValues | unde
   )
 }
 
+/**
+ * A workflow invocation's runs, read from its level as the trace's cards are, and drawn as the cards
+ * draw them: the state glyph (none once done), the run's name, how far it has got
+ * (`runStatusWords`), and its progress line while more than one invocation has work left. The name
+ * goes to the run's card in the trace, showing the workflow's level first when the trace shows
+ * another.
+ */
+function Runs({ jobId, pathname }: { jobId: string; pathname: string }) {
+  const level = useLevel(jobId, pathname)
+  const opener = useLevelOpener()
+  const runs = level.steps.filter((step) => step.progress.counts !== null)
+  if (runs.length === 0) return null
+  return (
+    <section className={styles.section}>
+      <h3 className={styles.heading}>Runs</h3>
+      <ul className={styles.runs}>
+        {runs.map((step) => {
+          const counts = step.progress.counts!
+          const showsLine = counts.total > 1 && counts.done + counts.failed < counts.total
+          return (
+            <li key={step.id} className={styles.run}>
+              <StateGlyph glyph={step.progress.glyph} counts={counts} spin reserve />
+              {opener ? (
+                <button className={styles.runName} onClick={() => opener.open(pathname, step.name)}
+                  title={`${step.method ?? step.name} · go to its card in the trace`}>
+                  {step.name}
+                </button>
+              ) : (
+                <span className={styles.runName}>{step.name}</span>
+              )}
+              <span className={cx(styles.runStatus, step.progress.glyph.failed && styles.isFailed)}>
+                {runStatusWords(counts)}
+              </span>
+              {showsLine && <ProgressLine counts={counts} className={styles.runLine} />}
+            </li>
+          )
+        })}
+      </ul>
+    </section>
+  )
+}
+
 /** A workflow invocation's button showing its level in the trace; none while the trace shows it. */
-function OpenInTrace({ pathname }: { pathname: string }) {
+function OpenWorkflowTrace({ pathname }: { pathname: string }) {
   const opener = useLevelOpener()
   if (!opener || opener.shown === pathname) return null
   return (
     <button className={styles.openTrace} onClick={() => opener.open(pathname)} title="show this invocation's steps in the trace">
-      Open in trace
+      Open workflow trace
     </button>
   )
 }

@@ -21,6 +21,9 @@ export interface JobEvent {
   readonly jobId: string
   readonly workflowName: string
   readonly resumed: boolean
+  /** The view of the job that a coding agent asks the open pages to show, as a viewer URL's
+   *  fragment without its `#` (`open_in_viewer`); absent for a launch. */
+  readonly fragment?: string
 }
 
 export type ViewerEvent = ViewsEvent | JobEvent

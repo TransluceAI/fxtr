@@ -2,8 +2,7 @@
 
 :func:`write_project` writes an empty project: a ``pyproject.toml`` with its ``[tool.fxtr]``
 table, a Python package under ``src/``, a ``.gitignore``, a ``.env`` for API keys, and a
-``README.md`` with setup
-instructions. It also writes a renderer package (``views/``, named in
+``README.md`` with setup instructions. It also writes a renderer package (``views/``, named in
 ``[tool.fxtr.views]``) with an empty bundle. Pass ``example=True`` to include a complete
 greeting experiment, its ``launch.py``, and its renderers: the greeting's views and a results
 overview. The documentation's project configuration page

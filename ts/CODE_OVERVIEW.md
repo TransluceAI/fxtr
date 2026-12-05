@@ -262,8 +262,8 @@ linked workspace packages, without relying on Node's native TypeScript support. 
 into the directory the `FXTR_VIEW_BUNDLE_OUT_DIR` environment variable (`VIEW_BUNDLE_OUT_DIR_ENV`)
 names, which is how `fxtr views build` builds into a scratch directory before replacing `dist/`
 (`outDir` overrides both). The config builds the entry as a library IIFE with the shared modules
-external, mapped by `output.globals` to fixed identifiers, and JSX forced through the automatic
-runtime (so it goes through the shared `react/jsx-runtime`). A post-phase plugin then wraps the
+external, mapped by `output.globals` to fixed identifiers, and JSX forced through the shared
+production `react/jsx-runtime`. A post-phase plugin then wraps the
 emitted code in the default-exported factory, which binds those identifiers from its `shared`
 argument and returns the entry's default export, and writes the manifest last, naming the files
 actually emitted (the stylesheet is whatever CSS the package imports, extracted by Vite). The
@@ -288,7 +288,13 @@ colours in order and points along the sequential and diverging scales, as `var()
 `color-mix()` over the shell's `--chart-*` tokens, and the ink legible on them), `format.ts`
 (numbers as the viewer writes them), `controls.tsx` (`Stat`/`Stats`, `Segmented`, `Select`,
 `DetailBox`), and `stored_state.ts` (`useStoredState`, UI state kept under a key of a panel's
-storage, with an optional type guard for reading saved state). Invocation
+storage, with an optional type guard for reading saved state). For any view: `hover_card.tsx`
+(`HoverCard`, a card shown above every pane while the reader hovers or focuses an element; its
+module comment says how) and `scroll.ts` (`scrollIntoPane`, which scrolls the pane that holds an
+element to show the element; its module comment says why `scrollIntoView` is not enough).
+The `fxtr-view-kit/json_text` subpath parses JSON objects or lists in a string and formats them as
+indented text. The shell's data tree and the conversation renderers use it. The bundle carries
+its own copy of these helpers. Invocation
 adapters (`single_invocation.tsx`): `eachInvocation(View, { Summary })` wraps a view of one loaded
 record as an invocation renderer of one or several, a collapsible section per spawn, headed by
 `spawnKeyLabel` and the optional `Summary`, each loading and failing on its own (`sections.tsx`);
@@ -304,7 +310,8 @@ pages, sorts, and filters on the server. The rule for
 which is which: a component when the kit owns structure or logic (several elements in a fixed
 arrangement, or markup derived from data), a `layout` class when it is a look on one element the
 caller writes anyway, of whatever tag and content. The components' own classes are private
-(`kit.module.css`, `table.module.css`, `chart.module.css`, `controls.module.css`); `layout`
+(`kit.module.css`, `table.module.css`, `chart.module.css`, `controls.module.css`,
+`hover_card.module.css`); `layout`
 (`layout.module.css`) is the one shared map. Depends only on fxtr-view, with React and jotai as
 peers. A package that uses the kit
 bundles its own copy: the kit is not a shared module, so it changes without a new
@@ -457,7 +464,15 @@ packages/fxtr-view-cbor-tree/src/
 ├── tree.tsx    DataTree: a collapsible tree over any DataValue (maps, lists, scalars, bytes,
 │               EntityID leaves as inline EntityLinks; the root's rows flush, with no toggle);
 │               the collapsed paths live in a JSON record atom the caller hands down;
-│               ScalarValue, Container and Branch, its leaves and containers
+│               a Branch collapsed after it was drawn keeps its children mounted under
+│               hidden="until-found", so the browser's find searches them and opens the branch
+│               (beforematch); one collapsed at mount draws nothing until it opens;
+│               ScalarValue, Container and Branch, its leaves and containers; a string
+│               is shown unescaped, and a string that holds JSON as a tree of it (StringNode);
+│               a string of several lines is highlighted when a path beside it names its
+│               language (HighlightedString)
+├── highlight.ts Shiki's small build for the tree's strings (the shell's twin of
+│               fxtr-view-behaviors' highlight.ts; kept in step by hand)
 ├── views.tsx   CborTreePanel (type name, cid, the tree; collapsed state via
 │               validatedAtom + subAtom on the panel's storage), CborTreePartialPanel (the same
 │               for a value still being produced: no cid, marked partial), CborTreeInlineLink (short type name + shortCid),
@@ -526,15 +541,42 @@ adds the renderers of the project's view bundle after these.
 
 `ts/packages/fxtr-view-behaviors` provides entity views for behaviors `ChatRollout`, `Transcript`,
 `TranscriptGroup`, `AgentRun`, and session initialization. `entities.tsx` and `messages.tsx`
-present conversations, metadata, usage, and failures. `types.ts` exports the current type tags
+present conversations, metadata, usage, and failures. A tool result's text scrolls in a box of
+a tool call's height, as indented JSON when it is all JSON (`ToolResultText` in `messages.tsx`).
+`highlight.ts` highlights code with Shiki's small build (`shiki/core`, the JavaScript regex
+engine, six languages, GitHub's two themes as `--shiki-light` / `--shiki-dark`, picked by
+`light-dark()`), for a language the run names (`languageOfFence`, `languageOfFileExtension`,
+`languageOfArgument`); `CodeLines` in `messages.tsx` draws the lines, with cited spans marked.
+`FencedText` in `messages.tsx` sets each fenced code block of a message's text or reasoning as
+code (`textParts` cuts the text, keeping each line's number for citations).
+`math.tsx` finds LaTeX math in that text (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, with prices left as
+text) and draws it as MathML with Temml (`trust` off, unreadable LaTeX shown as written).
+`ProseLines` draws a formula in place of the lines it spans and marks it whole when a cited line
+is among them; a cited line with inline math is drawn as written, so its anchors can be marked.
+Each message with math has a "Show as written" button.
+`citableLines` in `messages.tsx` writes a message's citable lines of one kind (`L`, or `R` for
+reasoning) as the judge read them, as behaviors' `message_lines` does, and the shared fixture
+checks the two agree for both kinds.
+`labelledTranscripts` in `entities.tsx` lists an agent run's transcripts in the order a judge
+numbers them.
+Shiki and Temml are registry dependencies, so a project that vendors the package declares them too. The
+package also imports `fxtr-view-kit`, which every project's renderer package links. `types.ts` exports the current type tags
 and wire shapes; rollouts, their turns, and their end records use `.v2`, and a rollout's
 `initialization` is a tagged record or explicit null. The `ChatRollout` and `Transcript`
 conversation views are declared in `selector.ts` and read a `selector` param, a `MessageSelector`
-(`{ message: n }`, the `n`th message the view draws), which `Messages` marks and scrolls to,
-gliding there in half a second (`glide`). A
+(`{ message: n }`, the `n`th message the view draws), which `Messages` marks and scrolls to
+with fxtr-view-kit's `scrollIntoPane`. A
 selector may also pick lines of that message (`lines: [first, last]`), which the view highlights
 and scrolls to; the lines are the ones a judge can cite, counted as behaviors' `message_lines`
-counts them (each non-empty line of its text, and each tool call, which is one line). An
+counts them (`citedLineCount` in `messages.tsx`: each non-empty line of its text, each tool
+call's first line, and each non-empty line of a tool call's arguments shown below, which the
+view shows as code under the call). With `line_kind: "R"`, the lines are the message's
+reasoning lines instead (`citedLineCount` with kind `R`: each non-empty line of a reasoning
+block's reasoning, then of its summary), and the reasoning block that holds them opens. A selector may also give `anchors`, the two anchors of a
+span within those lines, as a judge writes them after a line address; the view highlights only
+that span (`anchoredRange` in `messages.tsx`, which finds anchors as behaviors' validator checks
+them, preferring the one match that cuts no word or number short, reads an empty anchor as the
+edge of its line, and falls back to whole lines). An
 `AgentRun`'s conversation view reads the same selector with a `transcript` (its place among the
 run's transcripts, in the order behaviors' `agent_run_transcripts` gives them), and opens that
 transcript, and the groups around it, at the message. It
@@ -564,8 +606,10 @@ its bundle, so stored model calls can be followed from its report
 (`example_projects/behavior_rollouts/` is the maintained example).
 
 `src/judging/` holds the views of behaviors' judge (`behaviors/src/behaviors/judging`): a
-`Judgment`'s panel, link and hover preview, and a `TextEntity`'s panel. They read `Judgment`
-entities, and are part of `behaviorsRenderers`, which a project registers in its own bundle. They
+`Judgment`'s panel, link and hover preview, its panel and line while a step is still making it
+(the partial `Judgment` that `judge` publishes as the step's live preview), and a `TextEntity`'s
+panel. They read `Judgment` entities, and are part of `behaviorsRenderers`, which a project
+registers in its own bundle. They
 are laid out as the conversation views are, and share their styles (`behaviors.module.css`): a
 header with the kind and status, a title, and a dim summary line, then sections under small
 headings, with request messages in their roles' colours. A judgment's answer is one tree, as
@@ -585,12 +629,19 @@ packages/fxtr-view-behaviors/src/judging/
 │                   the output schema, read out of the first request (`outputSchemaOf`, in the
 │                   order the judge was given its fields), the schema at a path, and what a
 │                   field holds in words
+├── collapsible.tsx `Collapsible`, a part that opens and closes (a `<details>` whose open state
+│                   is React state), and expand all and collapse all over a view's parts: the
+│                   view keeps its last change (`useExpandAll`), draws `ExpandAllButtons` beside
+│                   the affected section's heading, and wraps its parts in `ExpandAllScope`; a part follows each
+│                   change, and the reader opens or closes it between changes
 ├── request_sections.tsx
 │                   the sections `judge` writes into a request (`sectionsOf`),
 │                   `MessageWithSections`, a message's text with each section (and the citation
-│                   instructions) collapsed under its name, opening to the text sent, and
+│                   instructions) collapsed under its name (a `Collapsible`), opening to the text
+│                   sent (`collapsesAnyPart` says whether a text has such a part), and
 │                   `ConversationMessage`, a message of a judgment's conversation in its role's
-│                   colours, with a note and an invalid answer's problems
+│                   colours, with a note and an invalid answer's problems; an answer still being
+│                   written is drawn whole, as a transcript draws it
 ├── unsent_blocks.tsx
 │                   the blocks of a transcript or an agent run under the addresses the judge
 │                   cites (`LabelledBlock`, `blocksOf`, matching agent_run_evidence.py), and
@@ -603,24 +654,30 @@ packages/fxtr-view-behaviors/src/judging/
 ├── text_entity.tsx `TextPanel`, a `TextEntity` (a rubric, a judge's instructions) under a
 │                   header with its kind, as text to read: its markdown headings, rules, bold,
 │                   italics and code set as such, and the lines of a paragraph wrapped by hand
-│                   joined (`joinHardWrappedLines`)
+│                   joined (`joinHardWrappedLines`); fenced code, and a text that is all JSON,
+│                   as code in a box that scrolls past 320px
 ├── judgment.tsx    `JudgmentPanel`, its inline link and hover preview, registered in
 │                   `behaviorsRenderers`, and `JudgmentDetail`, the panel's default view. Its
 │                   header gives `Failed` when it has no answer (and no status otherwise), a
 │                   `judge conversation` chip that opens the conversation, how its attempts went (each answer
-│                   valid or invalid, or the call failed), and `UnsentBlocksWarning`'s blocks
-│                   the judge was not sent. Under it, the answer is one tree in the schema's order
+│                   valid or invalid, or the call failed), `UnsentBlocksWarning`'s blocks the
+│                   judge was not sent. The Answer heading has expand all and collapse all when
+│                   the answer has a group (a `Collapsible`, closed to start with two or more
+│                   levels deep). Under it, the answer is one tree in the schema's order
 │                   (`AnswerEntry`): each key, then its value, a value in blue, prose after its
 │                   key, and a map or a list a group that opens and closes, its entries set in
-│                   under a rule. A key has a hover card with its schema description, what it
+│                   under a rule. A key has a `HoverCard` (fxtr-view-kit) with its schema description, what it
 │                   holds and its parent's description. The hover preview sums the answer up by
 │                   its values (`answerFields`, drawn by `AnswerLine`) and the start of the
-│                   first prose field; the inline link writes the values as one line of text. A
-│                   citation in prose is a quote-mark chip (`CitationChip` with `quote`), and a
-│                   field that is one citation a chip naming it; either opens the cited entity
+│                   first prose field; the inline link writes the values as one line of text
+│                   (`JudgmentLine`, which the preview's line shares for a finished value). A
+│                   citation in prose is a chip that shows the cited message's number, a short
+│                   address, or a quotation mark (`citationChipText`). A reader who hovers the chip
+│                   sees the cited lines as the judge read them (`CitedLinesCard`). A
+│                   field that is one citation is a chip naming it. Either chip opens the cited entity
 │                   in a pane of its own at those lines, through `useEntityLinks`. The addresses are behaviors'
 │                   (judging/agent_run_evidence.py): lines of a block of a transcript or of an
-│                   agent run's transcript (`B3L4`, `T1B3L4-6`), read by `selectorOf`. A
+│                   agent run's transcript (`B3L4`, `T1B3L4-6`, `B3R0-2` for reasoning lines), read by `selectorOf`. A
 │                   citation's place in its field's text is counted in code points, as Python
 │                   counts, which `indexOfCodePoint` turns into a string index
 ├── judge_arguments.tsx
@@ -631,12 +688,25 @@ packages/fxtr-view-behaviors/src/judging/
 ├── judgment_panes.tsx
 │                   the panes a judgment opens, each under a header titled by its part: its
 │                   conversation, `JudgeConversationView`, titled "Judge conversation" (its header
-│                   with the tokens its answers used;
+│                   with the tokens its answers used; expand all and collapse all
+│                   beside the Messages heading control the collapsed parts of its messages;
 │                   the whole conversation with the model as one list,
-│                   `conversationOf`: the messages `judge` filled in, each answer marked valid
-│                   or invalid, the correction after an invalid one, a failed call; then
-│                   `JudgeArguments`) and its output schema as JSON; `attemptsLine`, how the
-│                   attempts went
-└── judging.module.css  what only a judgment draws: its answer's tree, keys' hover cards,
-                    citation and part chips, the conversation's parts
+│                   `conversationOf`, drawn by `JudgeMessages`: the messages `judge` filled in,
+│                   each answer marked valid or invalid, the correction after an invalid one, a
+│                   failed call; then `JudgeArguments`) and its output schema as JSON;
+│                   `attemptsLine`, how the attempts went; `answerEntries`, one attempt's answer
+│                   read from its response alone, which a judgment still being made shares
+├── partial_judgment.tsx
+│                   a judgment still being made, the step's live preview, whose attempts leave
+│                   out their requests: `judgmentSoFar` reads its finished attempts
+│                   (each one's response alone) and the answer so far of the attempt in flight,
+│                   the last one while its reasons are null; `JudgmentPartialPanel` shows its
+│                   header in progress (or stopped before finishing) and its answers in
+│                   `JudgeMessages`, each invalid one with what was wrong, ending in the answer
+│                   being written; `JudgmentPartialInline` gives the running row's line
+│                   ("attempt 2 · 1 invalid · streaming…"); a finished judgment published as a
+│                   preview shows as a stored one does
+└── judging.module.css  what only a judgment draws: its answer's tree, the lines of keys' cards,
+                    citation and part chips, the conversation's parts, the expand all and
+                    collapse all buttons
 ```

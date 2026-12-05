@@ -14,6 +14,7 @@ import json
 import uuid
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Text, and_, case, cast, exists, func, literal, or_, select, true
@@ -58,7 +59,7 @@ from .contracts import (
     StateCounts,
     state_counts,
 )
-from .git_history import Launch
+from .git_history import Launch, read_history
 from .projections import error_view, no_activity, overview_node
 from .reader import ViewerReader
 from .scope import JobScope, require_invocation
@@ -517,8 +518,7 @@ async def job_launches(
 ) -> list[Launch]:
     """The newest ``limit`` jobs the reader's scope allows, with the code each launched at (its
     first job attempt's), newest first, in one query plus a load of the code versions not in
-    ``code_versions`` yet. The local viewer's commit view reads this; no route of the reader
-    app does.
+    ``code_versions`` yet, for the job picker's commit view (:func:`job_commits`).
 
     ``code_versions`` is the caller's, kept between calls: a code version is content-addressed,
     so one read never goes stale. A job with no job attempt is left out.
@@ -557,6 +557,25 @@ async def job_launches(
         for row in rows
         if row.code is not None
     ]
+
+
+async def job_commits(
+    reader: ViewerReader, repository: Path, code_versions: dict[bytes, CodeVersion]
+) -> dict[str, Any] | None:
+    """The job picker's commit view: where the newest :data:`JOB_COMMITS_LIMIT` jobs the reader's
+    scope allows are shown among the commits of the git repository at or enclosing
+    ``repository`` (:func:`~.git_history.read_history`'s answer), with ``truncated``, whether
+    the reader has more jobs than it places. ``fxtr view`` reads the project's own checkout;
+    a hub reads its copy of the project's repository.
+
+    Returns:
+        The JSON-ready answer, or ``None`` when there is no git repository there.
+    """
+    launches = await job_launches(reader, code_versions)
+    history = await read_history(repository, launches)
+    if history is not None:
+        history["truncated"] = len(launches) >= JOB_COMMITS_LIMIT
+    return history
 
 
 async def level_overview(

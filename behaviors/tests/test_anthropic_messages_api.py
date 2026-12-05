@@ -72,9 +72,9 @@ from behaviors.types.rollout import (
 from behaviors.types.streaming import (
     StreamEvent,
     StreamKeepalive,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -127,7 +127,9 @@ def _state(value: TaggedDataclass) -> DynamicData:
 
 def _signed(text: str, signature: str) -> ContentReasoning:
     return ContentReasoning(
-        text=text, form="summary", reasoning_state=_state(AnthropicSignature(signature))
+        reasoning=None,
+        summary=text or None,
+        reasoning_state=_state(AnthropicSignature(signature)),
     )
 
 
@@ -167,8 +169,9 @@ def test_reasoning_renders_as_thinking_and_redacted_thinking_blocks() -> None:
                     content=(
                         _signed("c", "EqQBCkYIBxgC"),
                         ContentReasoning(
-                            text="",
-                            form="redacted",
+                            reasoning=None,
+                            summary=None,
+                            redacted=True,
                             reasoning_state=_state(AnthropicRedactedThinking("opaque")),
                         ),
                         ContentText(text="done"),
@@ -352,8 +355,8 @@ def test_render_context_hoists_system_and_merges_user_roles() -> None:
                 AssistantMessage(
                     content=(
                         _signed("thought", "sig"),
-                        ContentReasoning(text="unsigned", form="summary"),
-                        ContentReasoning(text="literal", form="full"),
+                        ContentReasoning(reasoning=None, summary="unsigned"),
+                        ContentReasoning(reasoning="literal", summary=None),
                         ContentText(text="calling"),
                         ContentToolUse(id="t1", name="run", input={"x": 1}, parse_error=None),
                     )
@@ -627,6 +630,26 @@ _FULL_STREAM = (
     _MESSAGE_STOP,
 )
 
+_FULL_MESSAGE: dict[str, Any] = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-test",
+    "content": [
+        {"type": "thinking", "thinking": "hm", "signature": "sig"},
+        {"type": "text", "text": "Hello world"},
+        {"type": "tool_use", "id": "toolu_1", "name": "run", "input": {"a": 1}},
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": None,
+    "usage": {
+        "input_tokens": 10,
+        "output_tokens": 42,
+        "cache_read_input_tokens": 3,
+        "cache_creation_input_tokens": 2,
+    },
+}
+
 _FULL_RESPONSE = ModelResponse(
     id="msg_1",
     output=(
@@ -649,11 +672,58 @@ _FULL_RESPONSE = ModelResponse(
 )
 
 
+def _assert_alike(
+    streamed: ModelResponse | ModelCallFailure, whole: ModelResponse | ModelCallFailure
+) -> None:
+    """The same outcome: an equal response, or a failure of the same category."""
+    if isinstance(streamed, ModelCallFailure):
+        assert isinstance(whole, ModelCallFailure)
+        assert whole.category == streamed.category
+    else:
+        assert whole == streamed
+
+
+def _hello_stream(stop_reason: str) -> list[bytes]:
+    return [
+        _message_start(),
+        _block_start(0, {"type": "text", "text": ""}),
+        _block_delta(0, {"type": "text_delta", "text": "Hello"}),
+        _block_stop(0),
+        _message_delta(stop_reason),
+        _MESSAGE_STOP,
+    ]
+
+
+def _hello_message(stop_reason: str) -> dict[str, Any]:
+    return _FULL_MESSAGE | {
+        "content": [{"type": "text", "text": "Hello"}],
+        "stop_reason": stop_reason,
+    }
+
+
+_OVERLOADED = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+
+# Each outcome as a stream and as the whole `Message` body that the same call returns unstreamed.
+_OUTCOMES: dict[str, tuple[list[bytes], dict[str, Any]]] = {
+    **{
+        stop: (_hello_stream(stop), _hello_message(stop))
+        for stop in ("end_turn", "max_tokens", "refusal", "stop_sequence")
+    },
+    "error": ([_message_start(), _sse("error", _OVERLOADED)], _OVERLOADED),
+}
+
+
+@pytest.mark.parametrize("outcome", sorted(_OUTCOMES))
+def test_each_outcome_decodes_alike_streamed_and_whole(outcome: str) -> None:
+    frames, whole = _OUTCOMES[outcome]
+    _assert_alike(_decode(*frames)[1], decode_anthropic_message(json.dumps(whole).encode()))
+
+
 def test_stream_decoding_events_and_response() -> None:
     events, response = _decode(*_FULL_STREAM)
     assert events == [
-        StreamReasoningStart(form="summary"),
-        StreamReasoningDelta(text="hm"),
+        StreamReasoningStart(),
+        StreamReasoningSummaryDelta(text="hm"),
         StreamReasoningState(state=_state(AnthropicSignature("sig"))),
         StreamTextDelta(text="Hello "),
         StreamTextDelta(text="world"),
@@ -679,16 +749,16 @@ def test_a_streamed_signature_is_one_state_and_redacted_thinking_streams_whole()
     )
     redacted = _state(AnthropicRedactedThinking("opaque"))
     assert events == [
-        StreamReasoningStart(form="summary"),
-        StreamReasoningDelta(text="hm"),
+        StreamReasoningStart(),
+        StreamReasoningSummaryDelta(text="hm"),
         StreamReasoningState(state=_state(AnthropicSignature("sig"))),
-        StreamReasoningStart(form="redacted"),
+        StreamReasoningStart(redacted=True),
         StreamReasoningState(state=redacted),
     ]
     assert isinstance(response, ModelResponse)
     assert response.output[0].content == (
         _signed("hm", "sig"),
-        ContentReasoning(text="", form="redacted", reasoning_state=redacted),
+        ContentReasoning(reasoning=None, summary=None, redacted=True, reasoning_state=redacted),
     )
 
 
@@ -1251,6 +1321,13 @@ async def test_a_cancelled_stream_still_finishes_closing_the_upstream_response()
     assert body.close_started and body.closed, "the upstream close was cut off"
 
 
+async def test_generate_without_streaming_decodes_one_whole_response() -> None:
+    upstream = _Upstream([httpx2.Response(200, json=_FULL_MESSAGE)])
+    assert await upstream.api(stream_in_generate=False).generate(_request(_HI)) == _FULL_RESPONSE
+    (request,) = upstream.seen
+    assert "stream" not in json.loads(request.content)
+
+
 async def test_transport_keeps_repeated_extras_headers_and_query() -> None:
     upstream = _Upstream([_stream_response(*_FULL_STREAM)])
     request = _request(
@@ -1292,14 +1369,6 @@ async def test_transport_returns_status_errors_as_failures_without_retrying() ->
         provider_http_status=529,
     )
     assert len(upstream.seen) == 1  # the SDK would have retried a 529 on its own
-
-
-async def test_transport_returns_connection_errors_as_overloaded() -> None:
-    upstream = _Upstream([httpx2.ConnectError("refused")])
-    result = await upstream.api().generate(_request(context=_HI))
-    assert isinstance(result, ModelCallFailure)
-    assert result.category == "overloaded"
-    assert result.provider_http_status is None
 
 
 # --- forwarding ----------------------------------------------------------------------------------

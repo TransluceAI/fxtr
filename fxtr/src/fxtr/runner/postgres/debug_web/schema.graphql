@@ -266,6 +266,8 @@ type ArrayRow {
   key: JSON!
   "The row's value as base64-encoded DRISL bytes."
   value: Base64!
+  "The row's value in DAG-JSON form: an entity reference is {\"/\": cid}, bytes are {\"/\": {\"bytes\": base64}}. Read by coding agents; the browser decodes `value`."
+  valueJson: JSON
 }
 
 type EntityMeta {
@@ -273,7 +275,7 @@ type EntityMeta {
   typeTag: String!
 }
 
-"Exactly one array CID or a complete run identity; selection is only valid for a run."
+"Exactly one array CID or a complete run identity, with an optional dimension selection."
 input OutputSource {
   cid: String
   jobId: ID

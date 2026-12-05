@@ -180,3 +180,17 @@ def test_cid_string_round_trip() -> None:
         cid_from_str("nope")
     with pytest.raises(ValueError):
         cid_from_str("b!!!")
+
+
+def test_to_dag_json_writes_links_and_bytes_in_dag_json_form() -> None:
+    entity_id = EntityID(cid=codec.compute_cid(codec.encode("x")))
+    value = codec.decode(
+        codec.encode({"bb": [entity_id, b"\x00\x01\x02\x03"], "a": "text", "n": None})
+    )
+    written = codec.to_dag_json(value)
+    assert written == {
+        "a": "text",
+        "n": None,
+        "bb": [{"/": entity_id.cid_str()}, {"/": {"bytes": "AAECAw"}}],
+    }
+    assert isinstance(written, dict) and list(written) == ["a", "n", "bb"]  # canonical key order

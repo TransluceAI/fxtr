@@ -59,8 +59,8 @@ from fxtr.project.job_record import IMPORT_LIMITS, RecordFile, RecordFileError, 
 
 logger = logging.getLogger(__name__)
 
-JOB_VISIBILITIES = ("shared", "private", "public")
-"""Who may read a hub job: project readers, its owner, or anyone."""
+PROJECT_VISIBILITIES = ("private", "public")
+"""Who reads a hub project and its jobs: the people with a role on the project, or anyone."""
 
 
 class RemoteError(ProjectClientError):
@@ -88,8 +88,6 @@ class PushedJob:
             which names this push for ever, also after the job is pushed again.
         unchanged: True if the remote already held this record, with everything that goes
             beside it, so the push sent nothing new. The push set its tags either way.
-        visibility: Who may read the job on a hub, as its answer reports it; ``None`` for a
-            remote or answer that does not report visibility.
         url: The job's page on a hub, to open in a browser or send to someone; ``None`` for a
             remote with no web pages.
     """
@@ -100,7 +98,6 @@ class PushedJob:
     ref: str
     version: str
     unchanged: bool = False
-    visibility: str | None = None
     url: str | None = None
 
 
@@ -130,7 +127,7 @@ class Remote(abc.ABC):
 
     :meth:`push` and :meth:`pull` run the same way on every kind. A kind implements the steps
     that differ: :meth:`upload` and :meth:`download`, :meth:`check_push` when it has a rule on
-    what a push asks for, and :meth:`set_visibility` when it has job visibility.
+    what a push asks for, and :meth:`set_visibility` when its projects have a visibility.
 
     Args:
         config: The configuration of the remote.
@@ -159,7 +156,6 @@ class Remote(abc.ABC):
         job_id: JobID,
         *,
         tags: Sequence[str] = (),
-        visibility: str | None = None,
     ) -> PushedJob:
         """Send a settled job to the remote, and set tags to it.
 
@@ -169,24 +165,20 @@ class Remote(abc.ABC):
             tags: The tags to set. Whether an empty ``tags`` sets a default tag, and whether a
                 tag that is already on the remote moves to this job, is the kind's rule (see
                 the module docstring).
-            visibility: Who may read the job on the remote, for a kind that has job
-                visibility (``shared``, ``private``, or ``public`` on a hub). ``None`` leaves
-                the remote's default for a new job, and as it is for a job the remote holds.
 
         Raises:
             JobRunningError: If a process holds the job.
-            RemoteError: If a tag is not valid, the remote is not available, the record names a
-                commit this checkout lacks, or ``visibility`` is given to a kind without job
-                visibility.
+            RemoteError: If a tag is not valid, the remote is not available, or the record
+                names a commit this checkout lacks.
         """
-        await self.check_push(tags, visibility)
+        await self.check_push(tags)
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "job.car"
             logger.info("exporting job %s", job_id)
             await client.export_job(job_id, path)
             file = read_record(path)
             await self._push_commits(file)
-            return await self.upload(client, job_id, file, path, tags=tags, visibility=visibility)
+            return await self.upload(client, job_id, file, path, tags=tags)
 
     async def pull(
         self, client: ProjectClient, ref: str, *, update: bool = False, replace: bool = False
@@ -241,19 +233,16 @@ class Remote(abc.ABC):
                     ) from exc
             return await client.import_job(path, update=update, replace=replace)
 
-    async def check_push(self, tags: Sequence[str], visibility: str | None) -> None:
+    async def check_push(self, tags: Sequence[str]) -> None:
         """Refuse what this remote cannot do for a push, before the job is exported. The
-        default refuses a visibility, as a kind without job visibility must.
+        default refuses nothing.
 
         Args:
             tags: The tags the push sets.
-            visibility: The visibility the push asks for, or ``None``.
 
         Raises:
             RemoteError: If the remote cannot do what the push asks.
         """
-        if visibility is not None:
-            raise self._no_visibility()
 
     @abc.abstractmethod
     async def upload(
@@ -264,7 +253,6 @@ class Remote(abc.ABC):
         path: Path,
         *,
         tags: Sequence[str],
-        visibility: str | None,
     ) -> PushedJob:
         """Send an exported record file to the remote, set the tags, and say what the remote
         calls the push. The commits that the record names are on the git remote already.
@@ -275,7 +263,6 @@ class Remote(abc.ABC):
             file: The record, as read from ``path``.
             path: The record file. It is deleted after this returns.
             tags: The tags to set, as given to :meth:`push`.
-            visibility: Who may read the job, as given to :meth:`push`.
 
         Raises:
             RemoteError: If the remote refuses the push or is not available.
@@ -306,23 +293,20 @@ class Remote(abc.ABC):
         except ValueError:
             raise RemoteError(f"not a job id: {ref!r}") from None
 
-    async def set_visibility(self, job_id: JobID, visibility: str) -> None:
-        """Change who may read a job on the remote. The default refuses: only a kind with job
-        visibility (a hub) overrides it.
+    async def set_visibility(self, visibility: str) -> None:
+        """Change who reads the remote's project and its jobs. The default refuses: only a kind
+        whose projects have a visibility (a hub) overrides it.
 
         Args:
-            job_id: The job.
-            visibility: ``shared``, ``private``, or ``public`` on a hub.
+            visibility: One of :data:`PROJECT_VISIBILITIES`.
 
         Raises:
-            RemoteError: If the kind has no job visibility, or the remote refuses the change.
+            RemoteError: If the kind has no project visibility, or the remote refuses the
+                change.
         """
-        raise self._no_visibility()
-
-    def _no_visibility(self) -> RemoteError:
-        return RemoteError(
-            f"{self.name} (kind {self.config.kind!r}) has no job visibility: a job visibility"
-            " applies only to a hub remote"
+        raise RemoteError(
+            f"{self.name} (kind {self.config.kind!r}) has no project visibility: a visibility"
+            " applies only to a hub remote's project"
         )
 
     async def _push_commits(self, file: RecordFile) -> None:
@@ -455,7 +439,6 @@ async def push_job(
     *,
     remote: str | None = None,
     tags: Sequence[str] = (),
-    visibility: str | None = None,
 ) -> PushedJob:
     """Push a job to a remote of the client's project (see :meth:`Remote.push`).
 
@@ -465,10 +448,9 @@ async def push_job(
         job_id: The job to push.
         remote: The name of the remote. If it is ``None``, :func:`remote_for` selects the remote.
         tags: The tags to set (see :meth:`Remote.push`).
-        visibility: Who may read the job on the remote (see :meth:`Remote.push`).
     """
     built = remote_for(client.project, client.environment, remote)
-    return await built.push(client, job_id, tags=tags, visibility=visibility)
+    return await built.push(client, job_id, tags=tags)
 
 
 async def pull_job(
@@ -514,7 +496,7 @@ def pull_command(project: Project, pushed: PushedJob) -> str:
 
 
 __all__ = [
-    "JOB_VISIBILITIES",
+    "PROJECT_VISIBILITIES",
     "Download",
     "PushedJob",
     "Remote",

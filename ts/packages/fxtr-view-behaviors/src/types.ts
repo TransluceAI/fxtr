@@ -19,14 +19,51 @@ export interface TextContent extends EntityData {
   readonly type: "text";
   readonly text: string;
 }
-/** `form` says what `text` is: the model's own reasoning, a provider's summary of it, or
- *  reasoning the provider withheld (empty text). `reasoning_state` is a provider payload that
- *  only the provider's codec reads, so a viewer never shows it. */
+/** A reasoning block. `reasoning` is the model's own reasoning and `summary` is the provider's
+ *  summary of it. A block has one, both, or neither. `redacted` says the provider withheld the
+ *  reasoning. A block with neither text is not redacted unless `redacted` is true.
+ *  `reasoning_state` is a provider payload that only the provider's codec reads, so a viewer never
+ *  shows it. */
 export interface ReasoningContent extends EntityData {
+  readonly type: "reasoning";
+  readonly reasoning: string | null;
+  readonly summary: string | null;
+  readonly redacted: boolean;
+  readonly reasoning_state: EntityData | null;
+}
+
+/** A reasoning block as version 2 of the type stores it: one `text`, and a `form` that says
+ *  whether the text is the model's own reasoning (`full`) or a summary, or that the provider
+ *  withheld it (`redacted`, with empty text). Only `readReasoning` reads this shape. */
+export interface ReasoningContentV2 extends EntityData {
   readonly type: "reasoning";
   readonly text: string;
   readonly form: "full" | "summary" | "redacted";
   readonly reasoning_state: EntityData | null;
+}
+
+/** What a reasoning block holds, whichever version of the type stored it: the model's own
+ *  reasoning, the provider's summary, and whether the provider withheld the reasoning. A text
+ *  that is absent or empty is null. */
+export function readReasoning(block: ReasoningContent | ReasoningContentV2): {
+  reasoning: string | null;
+  summary: string | null;
+  redacted: boolean;
+} {
+  if (isVersion2(block)) {
+    const text = block.text || null;
+    return {
+      reasoning: block.form === "full" ? text : null,
+      summary: block.form === "summary" ? text : null,
+      redacted: block.form === "redacted",
+    };
+  }
+  // A block still being produced can lack a field, so each is read as absent unless it is set.
+  return { reasoning: block.reasoning || null, summary: block.summary || null, redacted: block.redacted === true };
+}
+
+function isVersion2(block: ReasoningContent | ReasoningContentV2): block is ReasoningContentV2 {
+  return typeof block["form"] === "string";
 }
 export interface ToolContent extends EntityData {
   readonly type: "tool_use";
@@ -36,7 +73,7 @@ export interface ToolContent extends EntityData {
   readonly input: DataMap | null;
   readonly parse_error: string | null;
 }
-export type ContentData = TextContent | ReasoningContent | ToolContent;
+export type ContentData = TextContent | ReasoningContent | ReasoningContentV2 | ToolContent;
 
 export interface MessageData extends EntityData {
   readonly role: "system" | "user" | "assistant" | "tool";

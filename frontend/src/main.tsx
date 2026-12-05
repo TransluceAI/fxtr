@@ -4,6 +4,7 @@ import { App } from './App'
 import { connectViewerEvents } from './api/events'
 import { configureViewer, LOCAL_CONFIG, renewViewerHeaders } from './config'
 import { hostedHeaders, hostedViewerConfig, isHosted, receiveHostedConfig } from './hosted'
+import { applyTheme } from './lib/theme'
 import { loadViews } from './views/registry'
 import { startLiveViews, useLiveViews } from './views/liveViews'
 import './styles/tokens.css'
@@ -23,11 +24,12 @@ function LiveApp() {
 // which job it shows (hosted.ts); it has no events, since a hub launches no runs and builds no
 // bundles: a job pushed again shows up through the periodic refresh (App.tsx's `Jobs`).
 async function start() {
-  const config = isHosted()
-    ? hostedViewerConfig(
-        await receiveHostedConfig(window, { onRenewal: (renewal) => renewViewerHeaders(hostedHeaders(renewal)) }),
-      )
-    : LOCAL_CONFIG
+  let config = LOCAL_CONFIG
+  if (isHosted()) {
+    const hosted = await receiveHostedConfig(window, { onRenewal: (renewal) => renewViewerHeaders(hostedHeaders(renewal)) })
+    applyTheme(hosted.theme)
+    config = hostedViewerConfig(hosted.config)
+  }
   configureViewer(config)
   const load = await loadViews()
   startLiveViews(load)

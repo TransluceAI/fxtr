@@ -17,9 +17,18 @@ const shortcutGroups = (modifier: string): { title: string; shortcuts: Shortcut[
     title: 'General',
     shortcuts: [
       { keys: [[modifier, ',']], action: 'Open keyboard shortcuts', context: 'Anywhere in the IDE, including text fields and dialogs.' },
+      { keys: [[modifier, 'J']], action: 'Open the job picker', context: 'When the job picker button is available. Focuses the job search.' },
       { keys: [['Esc']], action: 'Dismiss a dialog or popover', context: 'While a dialog, menu, slice panel, or key-column list is open.' },
       { keys: [['Tab'], ['Shift', 'Tab']], action: 'Focus the next / previous control', context: 'Moves between buttons, links, and inputs. Stays inside an open dialog.' },
       { keys: [['Enter'], ['Space']], action: 'Activate a button', context: 'When a button has keyboard focus. Links use Enter.' },
+    ],
+  },
+  {
+    title: 'Panels',
+    shortcuts: [
+      { keys: [['[']], action: 'Close the last panel', context: 'Closes the last browsing panel and keeps it to reopen. Pinned panels stay. Only while not typing and the focused control does not handle the key.' },
+      { keys: [[']']], action: 'Reopen the panels closed last', context: 'Reopens what the last [ or double Esc closed, where it was. Opening or changing a panel, or moving to another level, forgets what was closed.' },
+      { keys: [['Esc', 'Esc']], action: 'Close every panel', context: 'Esc twice in quick succession, with no other key between them. Pinned panels stay, and ] reopens the rest. An Esc that closes a dialog or popover does not count.' },
     ],
   },
   {
@@ -112,7 +121,7 @@ export function KeyboardShortcuts() {
                         {shortcut.keys.map((keys, index) => (
                           <span key={keys.join('+')} className={styles.binding}>
                             {index > 0 && <span className={styles.or}>or</span>}
-                            {keys.map((key) => <kbd key={key}>{key}</kbd>)}
+                            {keys.map((key, at) => <kbd key={`${at}:${key}`}>{key}</kbd>)}
                           </span>
                         ))}
                       </dd>

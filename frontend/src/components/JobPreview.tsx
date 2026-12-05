@@ -1,14 +1,15 @@
 import { useMemo, useState } from 'react'
-import { Check } from 'lucide-react'
-import { fetchJobReuse, type NodeReuse } from '../api/graphql'
+import { Check, LoaderCircle } from 'lucide-react'
+import { fetchJobReuse, type LevelOverview, type NodeReuse } from '../api/graphql'
 import { readOverview } from '../api/live'
 import { useQuery } from '../api/browse'
+import { keptQueryValue } from '../api/useQuery'
 import { buildLevel } from '../model/level'
 import { jobGlyph } from '../lib/progress'
 import { formatTime } from '../lib/time'
 import type { JobSummary, Level, StepDoc } from '../types'
 import { cx } from '../lib/cx'
-import { edgePath, layoutLevel } from './flowchartLayout'
+import { edgePath, layoutLevel, layoutShape } from './flowchartLayout'
 import { failureText } from './JobRow'
 import { StateGlyph } from './StateGlyph'
 import { RetryLine } from './Status'
@@ -91,14 +92,53 @@ interface Share {
   reused: number
 }
 
+/** A job's flowchart, ready to draw: the level, the shape of its steps that ran (`layoutShape`),
+ *  their layout, and what the job reused. */
+export interface PreparedFlow {
+  level: Level
+  shape: string
+  layout: CompactLayout
+  reuse: readonly NodeReuse[]
+}
+
+/** The `useQuery` key of a job's prepared flowchart. The key names the job's state, so a job in a
+ *  new state reads its flowchart again. */
+const flowKey = (job: JobSummary) => `job-preview:${job.id}:${job.state}`
+
+/** Whether `useQuery` keeps a job's prepared flowchart. If it does, the preview shows it at once,
+ *  with no layout to compute. */
+export function previewIsCached(job: JobSummary): boolean {
+  return keptQueryValue(flowKey(job)) !== undefined
+}
+
+/**
+ * A job's flowchart, ready to draw, from its root overview and its reuse counts.
+ *
+ * Args:
+ *   kept: The flowchart that this function prepared from the job's last read, if there is one. If
+ *     the steps that ran have the same shape now, the result keeps its layout. Thus a read that
+ *     changed only progress does not lay out the steps again.
+ */
+export function prepareFlow(jobId: string, overview: LevelOverview, reuse: readonly NodeReuse[], kept?: PreparedFlow): PreparedFlow {
+  const level = buildLevel(jobId, overview)
+  const shape = layoutShape(stepsThatRan(level.steps))
+  return { level, shape, layout: kept?.shape === shape ? kept.layout : compactLayout(level.steps), reuse }
+}
+
 function JobFlow({ job, onOpenStep }: { job: JobSummary; onOpenStep: (step: string) => void }) {
-  const loaded = useQuery(`job-preview:${job.id}:${job.state}`, async (signal) => {
-    const [overview, reuse] = await Promise.all([readOverview(job.id, job.root), fetchJobReuse(job.id, signal)])
-    return { level: buildLevel(job.id, overview), reuse }
+  const key = flowKey(job)
+  const loaded = useQuery(key, async (signal) => {
+    const [overview, reuse] = await Promise.all([readOverview(job.id, job.root, signal), fetchJobReuse(job.id, signal)])
+    return prepareFlow(job.id, overview, reuse, keptQueryValue<PreparedFlow>(key))
   })
   if (loaded.error) return <RetryLine error={loaded.error} onRetry={loaded.reload} />
-  if (!loaded.value) return <div className={styles.none}>Loading the workflow…</div>
-  return <FlowPreview level={loaded.value.level} reuse={loaded.value.reuse} onOpenStep={onOpenStep} />
+  if (!loaded.value) return (
+    <div className={styles.flowLoading} role="status" aria-label="Loading workflow">
+      <LoaderCircle size={12} aria-hidden="true" />
+    </div>
+  )
+  const { level, layout, reuse } = loaded.value
+  return <FlowPreview level={level} layout={layout} reuse={reuse} onOpenStep={onOpenStep} />
 }
 
 /** The preview's horizontal scale against the main flowchart, its cards' height, and the gap
@@ -117,8 +157,7 @@ const MAX_HEIGHT = 240
  * so the routes still pass between the cards rather than through them.
  */
 export function compactLayout(steps: readonly StepDoc[]) {
-  const ran = steps.filter((step) => step.progress.counts !== null)
-  const full = layoutLevel(ran, { sideInputs: false, smallest: true })
+  const full = layoutLevel(stepsThatRan(steps), { sideInputs: false, smallest: true })
   const rows = full.ranks.length
   const gap = rows < 2 ? ROW_GAP : Math.max(MIN_ROW_GAP, Math.min(ROW_GAP, (MAX_HEIGHT - rows * CARD_HEIGHT) / (rows - 1)))
   const top = (rank: number) => rank * (CARD_HEIGHT + gap)
@@ -139,6 +178,13 @@ export function compactLayout(steps: readonly StepDoc[]) {
   }
 }
 
+type CompactLayout = ReturnType<typeof compactLayout>
+
+/** The steps that the preview draws: those that the job ran some of, or reused. */
+function stepsThatRan(steps: readonly StepDoc[]): StepDoc[] {
+  return steps.filter((step) => step.progress.counts !== null)
+}
+
 /** A step under the pointer, and where its card is in the preview, for the tooltip. */
 interface Hover {
   step: StepDoc
@@ -150,14 +196,15 @@ interface Hover {
 }
 
 /**
- * The root workflow's steps, small and without text (compactLayout). A step's card is red when
+ * The root workflow's steps, small and without text, placed by `layout` (compactLayout). The
+ * layout can come from an earlier read of the same shape (`prepareFlow`), so each card takes its
+ * colour and tooltip from the step of that id in `level`. A step's card is red when
  * any of it failed, dark when the job ran some of it, and empty (an outline the colour of a faint edge) when the job ran none of it
  * (reused all of it from earlier jobs, or never reached it); an edge to or from an empty card is
  * faint, so the work the job did stands out. Hovering a card names the step and says what
  * happened to it; clicking it opens the job at the step.
  */
-export function FlowPreview({ level, reuse, onOpenStep }: { level: Level; reuse: readonly NodeReuse[]; onOpenStep: (step: string) => void }) {
-  const layout = useMemo(() => compactLayout(level.steps), [level.steps])
+export function FlowPreview({ level, layout, reuse, onOpenStep }: { level: Level; layout: CompactLayout; reuse: readonly NodeReuse[]; onOpenStep: (step: string) => void }) {
   const shares = useMemo(() => new Map<string, Share>(reuse.map((node) => [node.identity, node])), [reuse])
   const [hover, setHover] = useState<Hover | null>(null)
   const pad = 4

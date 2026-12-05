@@ -23,7 +23,10 @@
  * params its view declares. An entity shown by its cid is shown through a view only its data
  * decides (the default of its type, or one a view switcher picks among its type's), so its address
  * uses every param the panel binds itself (`own`: what the link opening it passed, a selector),
- * none of them required, and the view shown gets those it declares. A view whose declared params are not all bound, a workflow key left
+ * none of them required, and the view shown gets those it declares. A value at a field path of a
+ * step's record (`.output`) that is an entity reference, or may be one past a reference on the way
+ * (`opensEntity`), is shown through the entity's view too, so its address also uses every param
+ * the panel binds itself, and the entity's view gets those it declares. A view whose declared params are not all bound, a workflow key left
  * unbound (or bound to a value no key can be), or a level still loading is a **problem** of the
  * params (or of time), which a panel waits out or a link can fix; an address naming nothing is a
  * **structural** problem, and a browsing panel at one closes (`useColumns`).
@@ -32,9 +35,9 @@
 import { EntityPanel, InvocationPanel, PagePanel, type AnyRenderer } from 'fxtr-view'
 import { renderersFor, type DispatchRegistry } from 'fxtr-view-shell-util'
 import type { KeyValue, Level, SchemaJson, StepDoc } from '../types'
-import { schemaAt } from '../model/schema'
+import { isReference, schemaAt } from '../model/schema'
 import { isProjectRenderer } from '../views/registry'
-import { VIEWS, formatAddress, isKeyValue, type Address, type Location, type Params } from './address'
+import { VIEWS, applyRelLocation, formatAddress, isKeyValue, type Address, type Location, type Params, type Rel } from './address'
 
 /** A level as the catalog has it so far. */
 export type LevelLookup =
@@ -138,6 +141,18 @@ export function isPage(registry: DispatchRegistry, id: string | null): boolean {
 }
 
 /**
+ * The location `rel` names after a view at `base` (the location of the view before it; null for
+ * none). A view of no location (a page, the experiment) names none, whatever comes before it: it
+ * is written with no location, as a view at the same location as the one before it is
+ * (`address.ts`'s `formatRel`), so one read back from text (a link) says the same location, and
+ * only the view tells the two apart. Throws `AddressError` when `rel` does not apply to `base`.
+ */
+export function relLocation(rel: Rel, base: Location | null, registry: DispatchRegistry): Location | null {
+  if (rel.location.kind === 'same' && (rel.view === VIEWS.experimentReadme || isPage(registry, rel.view))) return null
+  return applyRelLocation(rel.location, base)
+}
+
+/**
  * The pathname of a workflow node's run at `key` (its mapped then replica dims, by name), as the
  * runner names it: the parent's pathname, `/`, the node's name, then `[dim:value,…]` with values
  * JSON-encoded (`append_mapped_key` in fxtr's `experiment/workflows.py`). A number is written as
@@ -230,7 +245,7 @@ export function resolve(address: Address, env: Params, catalog: Catalog, own: re
     } else {
       const step = resolveStep(location, view, env, catalog)
       resolved = step.address
-      takes = step.takes
+      takes = opensEntity(step.target) ? [...new Set([...step.takes, ...own])] : step.takes
       declared = step.declared
       target = step.target
     }
@@ -248,9 +263,17 @@ export function resolve(address: Address, env: Params, catalog: Catalog, own: re
   return {
     address: resolved, params, text: formatAddress(resolved, params), env,
     // An entity's view is known only once its data loads, so it gets every param the address uses
-    // (its own), and dispatch narrows them to the ones the view shown declares.
-    viewParams: target?.kind === 'entity' ? params : pick(env, declared), takes, target, problem, structural, loading,
+    // (its own), and dispatch narrows them to the ones the view shown declares. So does an entity
+    // reached at a value's field path, which gets the params the panel binds itself.
+    viewParams: target?.kind === 'entity' ? params : target !== null && opensEntity(target) ? pick(env, own) : pick(env, declared),
+    takes, target, problem, structural, loading,
   }
+}
+
+/** Whether `target` is a value that is an entity reference, or may be one (its schema is unknown
+ *  past a reference on the way), which an entity's view shows. */
+function opensEntity(target: Target): boolean {
+  return target.kind === 'value' && (target.schema === null || isReference(target.schema))
 }
 
 const RENDERER_AT_PATH = 'a renderer shows a whole output or entity, not a field inside one: open this without a view'

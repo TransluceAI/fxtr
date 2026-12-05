@@ -106,10 +106,11 @@ def compare_request(
     carry (`reference_extras`, derived from the request, not from the decoder) against what
     the encoder sends.
 
-    Normalized away: `model` (rewritten by design), `stream` (the subject call always streams),
-    the dialect's equivalent spellings of content, JSON whitespace in re-encoded tool arguments,
-    synthesized reasoning-item ids (compared by presence, not value), and the codec's declared
-    defaults where the raw request omitted them. The returned ignore list names each
+    Normalized away: `model` (rewritten by design), `stream` (the model API that sends the request
+    sets it), the dialect's equivalent spellings of content, JSON whitespace in re-encoded tool
+    arguments, synthesized reasoning-item ids (compared by presence, not value), the id of a
+    reasoning item that has `reasoning_text` content and no `encrypted_content`, and the codec's
+    declared defaults where the raw request omitted them. The returned ignore list names each
     normalization that changed either side.
     Header names are compared case-insensitively; repeated names as their list of values.
     Differences in headers and query are reported under `/headers/<name>` and `/query/<name>`.
@@ -141,7 +142,7 @@ def normalized_request(dialect: Dialect, body: JSONObject) -> tuple[dict[str, An
     if "model" in body:
         fired.append("model (rewritten by design)")
     if "stream" in body:
-        fired.append("stream (the subject call always streams)")
+        fired.append("stream (the model API that sends the request sets it)")
     return _request_spellings(dialect, _without(body, ("model", "stream")), fired), fired
 
 
@@ -551,6 +552,15 @@ def _request_spellings(
                 if isinstance(item_id, str) and item_id.startswith(SYNTHETIC_REASONING_ID_PREFIX):
                     del item["id"]
                     ignored.append("synthesized reasoning-item ids")
+                elif "id" in item and item.get("content") and not item.get("encrypted_content"):
+                    # The vocabulary keeps an item's id in its state. The codec keeps this item
+                    # for its reasoning text, without state, and renders it under a synthesized
+                    # id.
+                    del item["id"]
+                    ignored.append(
+                        "ids of reasoning items with reasoning_text content and no"
+                        " encrypted_content"
+                    )
     elif dialect == "gemini_generate_content":
         _gemini_spellings(body, ignored)
     return body

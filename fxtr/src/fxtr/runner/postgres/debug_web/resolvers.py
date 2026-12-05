@@ -18,7 +18,7 @@ import base64
 from datetime import datetime, timedelta
 from typing import Any
 
-from ariadne import QueryType, ScalarType
+from ariadne import ObjectType, QueryType, ScalarType
 from graphql import GraphQLResolveInfo
 from sqlalchemy import select
 
@@ -638,6 +638,16 @@ def _serialize_json(value: Any) -> Any:
     return value
 
 
-BINDABLES = [query, datetime_scalar, json_scalar]
+array_row = ObjectType("ArrayRow")
+
+
+@array_row.field("valueJson")
+def resolve_array_row_value_json(row: dict[str, Any], _info: GraphQLResolveInfo) -> Any:
+    """The row's value in DAG-JSON form, decoded from its base64 DRISL ``value`` only when asked
+    for."""
+    return codec.to_dag_json(codec.decode(base64.b64decode(row["value"])))
+
+
+BINDABLES = [query, array_row, datetime_scalar, json_scalar]
 """Everything :func:`make_executable_schema` binds. ``Cid`` and ``Base64`` need no binding: they
 carry plain strings and pass through unchanged."""

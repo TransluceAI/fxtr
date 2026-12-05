@@ -49,9 +49,10 @@ from behaviors.types.response import (
 )
 from behaviors.types.streaming import (
     StreamEvent,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamTextDelta,
     StreamToolUseInputDelta,
     StreamToolUseStart,
@@ -127,7 +128,7 @@ _CONTEXT = (
     UserMessage(content=(CacheableContentText(text="hi", cache_control=CacheControl(ttl="5m")),)),
     AssistantMessage(
         content=(
-            ContentReasoning(text="thinking...", form="full"),
+            ContentReasoning(reasoning="thinking...", summary=None),
             ContentText(text="calling"),
             ContentToolUse(id="call_1", name="run", input={"x": 1}, parse_error=None),
         )
@@ -294,8 +295,8 @@ _FULL_STREAM = (
 )
 
 _FULL_EVENTS = [
-    StreamReasoningStart(form="full"),
-    StreamReasoningDelta(text="hm"),
+    StreamReasoningStart(),
+    StreamReasoningTextDelta(text="hm"),
     StreamTextDelta(text="Hello"),
     StreamToolUseStart(index=0, id="call_9", name="run"),
     StreamToolUseInputDelta(index=0, partial_json='{"x":2}'),
@@ -308,7 +309,7 @@ def _assert_full_response(result: ModelResponse | ModelCallFailure) -> None:
     assert result.output == (
         AssistantMessage(
             content=(
-                ContentReasoning(text="hm", form="full"),
+                ContentReasoning(reasoning="hm", summary=None),
                 ContentText(text="Hello"),
                 ContentToolUse(id="call_9", name="run", input={"x": 2}, parse_error=None),
             )
@@ -427,15 +428,15 @@ def test_signed_reasoning_text_entries_become_one_block_carrying_them() -> None:
     ]
     state = _state("test-model", merged)
     assert events == [
-        StreamReasoningStart(form="full"),
-        StreamReasoningDelta(text="The user"),
-        StreamReasoningDelta(text=" asks."),
+        StreamReasoningStart(),
+        StreamReasoningTextDelta(text="The user"),
+        StreamReasoningTextDelta(text=" asks."),
         StreamReasoningState(state=state),
         StreamTextDelta(text="Ankara."),
     ]
     assert isinstance(result, ModelResponse)
     assert result.output[0].content == (
-        ContentReasoning(text="The user asks.", form="full", reasoning_state=state),
+        ContentReasoning(reasoning="The user asks.", summary=None, reasoning_state=state),
         ContentText(text="Ankara."),
     )
 
@@ -500,14 +501,14 @@ def test_summary_and_encrypted_entries_form_one_block_sealed_by_the_encrypted_it
     ]
     state = _state("test-model", merged)
     assert events[:4] == [
-        StreamReasoningStart(form="summary"),
-        StreamReasoningDelta(text="**Weather**"),
-        StreamReasoningDelta(text=" in Ankara"),
+        StreamReasoningStart(),
+        StreamReasoningSummaryDelta(text="**Weather**"),
+        StreamReasoningSummaryDelta(text=" in Ankara"),
         StreamReasoningState(state=state),
     ]
     assert isinstance(result, ModelResponse)
     assert result.output[0].content[0] == ContentReasoning(
-        text="**Weather** in Ankara", form="summary", reasoning_state=state
+        reasoning=None, summary="**Weather** in Ankara", reasoning_state=state
     )
 
 
@@ -536,14 +537,14 @@ def test_unsigned_text_entries_are_literal_reasoning_once() -> None:
         _DONE,
     )
     assert events == [
-        StreamReasoningStart(form="full"),
-        StreamReasoningDelta(text="Let me"),
-        StreamReasoningDelta(text=" think."),
+        StreamReasoningStart(),
+        StreamReasoningTextDelta(text="Let me"),
+        StreamReasoningTextDelta(text=" think."),
         StreamTextDelta(text="Four."),
     ]
     assert isinstance(result, ModelResponse)
     assert result.output[0].content == (
-        ContentReasoning(text="Let me think.", form="full"),
+        ContentReasoning(reasoning="Let me think.", summary=None),
         ContentText(text="Four."),
     )
 
@@ -577,15 +578,15 @@ def test_fragmented_signature_and_format_only_on_the_first_fragment_accumulate()
     ]
     state = _state("test-model", merged)
     assert events == [
-        StreamReasoningStart(form="full"),
-        StreamReasoningDelta(text="Hm"),
-        StreamReasoningDelta(text=", ok"),
+        StreamReasoningStart(),
+        StreamReasoningTextDelta(text="Hm"),
+        StreamReasoningTextDelta(text=", ok"),
         StreamReasoningState(state=state),
         StreamTextDelta(text="Yes."),
     ]
     assert isinstance(result, ModelResponse)
     assert result.output[0].content[0] == ContentReasoning(
-        text="Hm, ok", form="full", reasoning_state=state
+        reasoning="Hm, ok", summary=None, reasoning_state=state
     )
 
 
@@ -690,17 +691,17 @@ def test_consecutive_signed_blocks_are_separate_and_the_last_completes_at_the_en
         ],
     )
     assert events == [
-        StreamReasoningStart(form="full"),
-        StreamReasoningDelta(text="One"),
+        StreamReasoningStart(),
+        StreamReasoningTextDelta(text="One"),
         StreamReasoningState(state=first),
-        StreamReasoningStart(form="full"),
-        StreamReasoningDelta(text="Two"),
+        StreamReasoningStart(),
+        StreamReasoningTextDelta(text="Two"),
         StreamReasoningState(state=second),
     ]
     assert isinstance(result, ModelResponse)
     assert result.output[0].content == (
-        ContentReasoning(text="One", form="full", reasoning_state=first),
-        ContentReasoning(text="Two", form="full", reasoning_state=second),
+        ContentReasoning(reasoning="One", summary=None, reasoning_state=first),
+        ContentReasoning(reasoning="Two", summary=None, reasoning_state=second),
     )
 
 
@@ -752,7 +753,7 @@ def test_non_streamed_reasoning_details_carry_the_response_model() -> None:
     result = decode_chat_completion(json.dumps(body).encode(), "openrouter")
     assert isinstance(result, ModelResponse)
     assert result.output[0].content[0] == ContentReasoning(
-        text="hm", form="full", reasoning_state=_state("anthropic/claude-sonnet-4.5", [entry])
+        reasoning="hm", summary=None, reasoning_state=_state("anthropic/claude-sonnet-4.5", [entry])
     )
 
 
@@ -770,7 +771,7 @@ def test_openrouter_state_is_echoed_unmodified_and_other_state_is_not() -> None:
 
     def assistant(state: DynamicData) -> AssistantMessage:
         return AssistantMessage(
-            content=(ContentReasoning(text="hm", form="full", reasoning_state=state), call)
+            content=(ContentReasoning(reasoning="hm", summary=None, reasoning_state=state), call)
         )
 
     own = _encode(_request(context=(*_HI, assistant(_state("test-model", merged)))), _OPENROUTER)
@@ -881,7 +882,7 @@ def test_fragments_without_index_or_id_continue_the_last_unsealed_entry_of_their
     )
     assert isinstance(result, ModelResponse)
     blocks = [b for b in result.output[0].content if isinstance(b, ContentReasoning)]
-    assert [b.text for b in blocks] == ["One two", "Three"]
+    assert [b.reasoning for b in blocks] == ["One two", "Three"]
     assert _states(result) == [
         OpenRouterReasoning(
             "test-model",
@@ -965,12 +966,12 @@ def test_an_encrypted_entry_followed_by_plain_text_is_still_echoed() -> None:
     )
     assert _echoed_details(streamed) == [encrypted]
     assert isinstance(streamed, ModelResponse)
-    assert streamed.output[0].content[1] == ContentReasoning(text="and then", form="full")
+    assert streamed.output[0].content[1] == ContentReasoning(reasoning="and then", summary=None)
     assert [type(e).__name__ for e in events] == [
         "StreamReasoningStart",
         "StreamReasoningState",
         "StreamReasoningStart",
-        "StreamReasoningDelta",
+        "StreamReasoningTextDelta",
         "StreamTextDelta",
     ]
     assert _echoed_details(_buffered([encrypted, plain])) == [encrypted]
@@ -1187,10 +1188,10 @@ def test_the_standard_variant_reads_only_the_literal_string_and_carries_no_signe
     )
     assert isinstance(result, ModelResponse)
     assert result.output[0].content == (
-        ContentReasoning(text="Hm", form="full"),
+        ContentReasoning(reasoning="Hm", summary=None),
         ContentText(text="ok"),
     )
-    assert events[:2] == [StreamReasoningStart(form="full"), StreamReasoningDelta(text="Hm")]
+    assert events[:2] == [StreamReasoningStart(), StreamReasoningTextDelta(text="Hm")]
     merged = [
         {
             "type": "reasoning.text",
@@ -1201,14 +1202,16 @@ def test_the_standard_variant_reads_only_the_literal_string_and_carries_no_signe
         }
     ]
 
-    for form in ("full", "summary"):
+    for reasoning, summary in (("Hm", None), (None, "Hm")):
         request = _request(
             context=(
                 *_HI,
                 AssistantMessage(
                     content=(
                         ContentReasoning(
-                            text="Hm", form=form, reasoning_state=_state("test-model", merged)
+                            reasoning=reasoning,
+                            summary=summary,
+                            reasoning_state=_state("test-model", merged),
                         ),
                         ContentText(text="ok"),
                     )
@@ -1248,31 +1251,89 @@ def test_chunk_decoding_events_and_response() -> None:
     _assert_full_response(result)
 
 
-def test_non_streamed_completion_decodes_like_the_stream() -> None:
-    body = {
+_FULL_COMPLETION: dict[str, Any] = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "reasoning_content": "hm",
+                "content": "Hello",
+                "tool_calls": [
+                    {
+                        "id": "call_9",
+                        "type": "function",
+                        "function": {"name": "run", "arguments": '{"x":2}'},
+                    }
+                ],
+            },
+            "finish_reason": "tool_calls",
+        }
+    ],
+    "usage": _USAGE,
+}
+
+
+def _assert_alike(
+    streamed: ModelResponse | ModelCallFailure, whole: ModelResponse | ModelCallFailure
+) -> None:
+    """The same outcome: an equal response, or a failure of the same category."""
+    if isinstance(streamed, ModelCallFailure):
+        assert isinstance(whole, ModelCallFailure)
+        assert whole.category == streamed.category
+    else:
+        assert whole == streamed
+
+
+def _hello_stream(finish_reason: str) -> list[bytes]:
+    return [
+        _chunk(_choice({"role": "assistant", "content": "Hello"})),
+        _chunk(_choice({}, finish_reason)),
+        _chunk({"usage": _USAGE}),
+        _DONE,
+    ]
+
+
+def _hello_completion(finish_reason: str) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion",
+        "model": "test-model",
         "choices": [
             {
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "reasoning_content": "hm",
-                    "content": "Hello",
-                    "tool_calls": [
-                        {
-                            "id": "call_9",
-                            "type": "function",
-                            "function": {"name": "run", "arguments": '{"x":2}'},
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": "Hello"},
+                "finish_reason": finish_reason,
             }
         ],
         "usage": _USAGE,
     }
-    _assert_full_response(decode_chat_completion(json.dumps(body).encode()))
+
+
+# An OpenRouter provider that fails inside a 200 sends an error object in place of a completion.
+_PROVIDER_ERROR = {"error": {"message": "the provider returned an error", "code": 502}}
+
+# Each outcome as a stream and as the whole completion body that the same call returns unstreamed.
+_OUTCOMES: dict[str, tuple[list[bytes], dict[str, Any]]] = {
+    **{
+        finish: (_hello_stream(finish), _hello_completion(finish))
+        for finish in ("stop", "length", "content_filter")
+    },
+    "tool_calls": (list(_FULL_STREAM), _FULL_COMPLETION),
+    "error": ([_chunk(_PROVIDER_ERROR)], _PROVIDER_ERROR),
+}
+
+
+@pytest.mark.parametrize("outcome", sorted(_OUTCOMES))
+def test_each_outcome_decodes_alike_streamed_and_whole(outcome: str) -> None:
+    frames, whole = _OUTCOMES[outcome]
+    _assert_alike(_decode(*frames)[1], decode_chat_completion(json.dumps(whole).encode()))
+
+
+def test_non_streamed_completion_decodes_like_the_stream() -> None:
+    _assert_full_response(decode_chat_completion(json.dumps(_FULL_COMPLETION).encode()))
 
 
 def test_tool_call_start_defers_until_name_is_known() -> None:
@@ -1430,13 +1491,18 @@ class _Upstream:
             raise answer
         return answer
 
-    def api(self) -> OpenAICompatibleAPI:
+    def api(self, stream_in_generate: bool = True) -> OpenAICompatibleAPI:
         client = AsyncOpenAI(
             api_key="k",
             base_url="https://router.test/api/v1",
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handler)),
         )
-        return OpenAICompatibleAPI("test-model", client=client, extra_body={"provider": {"o": 1}})
+        return OpenAICompatibleAPI(
+            "test-model",
+            client=client,
+            extra_body={"provider": {"o": 1}},
+            stream_in_generate=stream_in_generate,
+        )
 
 
 async def test_transport_sends_the_encoded_body_and_decodes_the_stream() -> None:
@@ -1467,6 +1533,19 @@ async def test_transport_sends_the_encoded_body_and_decodes_the_stream() -> None
     }
 
 
+async def test_generate_without_streaming_decodes_one_whole_response() -> None:
+    upstream = _Upstream([httpx2.Response(200, json=_FULL_COMPLETION)])
+    _assert_full_response(
+        await upstream.api(stream_in_generate=False).generate(_request(context=_HI))
+    )
+    (request,) = upstream.seen
+    assert json.loads(request.content) == {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "provider": {"o": 1},
+    }
+
+
 async def test_transport_returns_status_errors_as_failures_without_retrying() -> None:
     upstream = _Upstream([httpx2.Response(503, content=_error_body("no provider available"))])
     result = await upstream.api().generate(_request(context=_HI))
@@ -1474,14 +1553,6 @@ async def test_transport_returns_status_errors_as_failures_without_retrying() ->
         category="overloaded", description="no provider available", provider_http_status=503
     )
     assert len(upstream.seen) == 1
-
-
-async def test_transport_returns_connection_errors_as_overloaded() -> None:
-    upstream = _Upstream([httpx2.ConnectError("refused")])
-    result = await upstream.api().generate(_request(context=_HI))
-    assert isinstance(result, ModelCallFailure)
-    assert result.category == "overloaded"
-    assert result.provider_http_status is None
 
 
 def test_grouped_tools_render_under_their_own_names_unless_they_collide() -> None:

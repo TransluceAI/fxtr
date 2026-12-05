@@ -9,7 +9,9 @@
 // them: the frame that measures a chart and hosts its tooltip, marks
 // pressable from the keyboard, legends (chart.tsx); the chart colours (colors.ts); number
 // formatting (format.ts); headline numbers, segmented and select controls, and the box showing a
-// pick (controls.tsx); and UI state kept in the panel's storage (stored_state.ts).
+// pick (controls.tsx); and UI state kept in the panel's storage (stored_state.ts). For any view:
+// a card shown above every pane while the reader hovers an element (hover_card.tsx), and a scroll
+// of a pane to one element, such as the part that a selector names (scroll.ts).
 //
 // A component when the kit owns structure or logic: several elements in a fixed arrangement, or
 // markup derived from data, so a caller passes data and never sees the inside. A `layout` class
@@ -38,7 +40,9 @@ export { DataTable, type DataTableProps, type TableColumn, type TableRowProps, t
 export { ChartFrame, Legend, ScaleLegend, pressable, useWidth, type ChartFrameProps, type ChartTooltip, type LegendItem } from "./chart";
 export { CHART_OTHER, CHART_SERIES, divergingFill, divergingInk, sequentialFill, sequentialInk, seriesColor } from "./colors";
 export { DetailBox, Segmented, Select, Stat, Stats, type Choice } from "./controls";
+export { HoverCard } from "./hover_card";
 export { MISSING, countLabel, formatNumber, formatPercent, formatSigned } from "./format";
+export { scrollIntoPane } from "./scroll";
 export { useStoredState } from "./stored_state";
 
 /** One turn of a chat transcript, as `MessageList` and `FirstTurn` show it: any data with a role

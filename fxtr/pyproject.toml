@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fxtr"
-version = "0.2.0a1"
+version = "0.5.0a0"
 description = "A configuration and orchestration system for modular, reproducible experiments"
 # Before 3.12.4, typing.get_type_hints cannot resolve a PEP 695 class's type parameters under
 # `from __future__ import annotations`, which the entity converter relies on.
@@ -41,7 +41,10 @@ debug-web = [
     "fxtr[runner]",
     "ariadne>=0.23",
     # Ariadne 1.1 allows graphql-core 3.3 but fails to import with it (no `ExecutionContext`).
-    "graphql-core>=3.2,<3.3",
+    # graphql-core 3.2.14 passes a second argument (`hide_suggestions`) to an enum's
+    # `parse_value`. Ariadne 1.1.1 replaces that method with one that takes one argument, so with
+    # 3.2.14 every enum sent as a query variable fails, such as the viewer's sort direction.
+    "graphql-core>=3.2,<3.2.14",
     "starlette>=0.37",
     "uvicorn[standard]>=0.30",
     # `fxtr view` rebuilds the project's view bundle as its sources change.

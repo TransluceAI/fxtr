@@ -23,6 +23,25 @@
 .details { margin: 3px 0; font-size: var(--text-xs); }
 .details > summary, .collection > summary { cursor: pointer; color: var(--fg-dim); padding: 3px 0; }
 .details pre { overflow: auto; max-height: 320px; padding: 10px; background: var(--bg-alt); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-sm); }
+/* An argument shown below a tool call, with a picked line, is shown whole, so the pane scrolls to the line. */
+.details pre.argument { max-height: none; }
+/* A model's reasoning, under its "Reasoning" disclosure: smaller and dimmer than the answer, behind
+   a rule, so it does not read as part of what the model said. A cited line in it is still marked. */
+.reasoning { margin: 2px 0 6px 3px; padding: 2px 0 2px 10px; border-left: 2px solid var(--line-strong); color: var(--fg-dim); }
+.reasoning .prose { font-size: var(--text-sm); }
+/* LaTeX math in a message's text, drawn as MathML (`ProseLines` in messages.tsx). */
+.mathDisplay { display: block; margin: 4px 0; overflow-x: auto; color: var(--fg); }
+.mathDisplay math, .mathInline math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", math; }
+mark.mathPicked { display: block; }
+.mathError { color: light-dark(#b22222, #ff8a80); }
+.asWritten { margin-left: auto; padding: 0 6px; border: 1px solid var(--line); border-radius: 3px; background: none; color: var(--fg-dim); font: inherit; font-weight: normal; text-transform: none; cursor: pointer; }
+.asWritten[aria-pressed="true"] { color: var(--fg); border-color: var(--line-strong); }
+/* A fenced code block in a message's text or reasoning (`FencedText` in messages.tsx). */
+pre.fencedCode { margin: 4px 0; padding: 6px 8px; border-radius: 3px; background: var(--bg-alt); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-sm); color: var(--fg); }
+.reasoningLabel { margin: 8px 0 2px; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.02em; color: var(--fg-dim); }
+/* A tool result's text scrolls inside a box of a tool call's height (`ToolResultText`). */
+.toolResult { max-height: 320px; overflow: auto; }
+pre.toolResult { margin: 0; padding: 10px; background: var(--bg-alt); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-sm); }
 .collection { border-top: 1px solid var(--line); padding: 5px 0; }
 .collection > summary { color: var(--fg); }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-bottom: 10px; font-size: var(--text-sm); }
@@ -48,3 +67,6 @@
 
 /* Structural hook for renderer tests. */
 .messages {}
+
+/* A highlighted piece of code (`highlight.ts`): its colour in the page's scheme. */
+.syntaxToken { color: light-dark(var(--shiki-light), var(--shiki-dark)); }

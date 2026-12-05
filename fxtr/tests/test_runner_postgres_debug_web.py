@@ -45,6 +45,7 @@ pytest.importorskip("ariadne")
 
 from ariadne import graphql  # noqa: E402
 from asgi_testing import PAGE_ORIGIN, a_page_socket, a_request  # noqa: E402
+from graphql import GraphQLEnumType, coerce_input_value, is_introspection_type  # noqa: E402
 from starlette.applications import Starlette  # noqa: E402
 from starlette.routing import Mount  # noqa: E402
 from starlette.types import ASGIApp, Message  # noqa: E402
@@ -227,10 +228,15 @@ async def test_job_view(database: Database) -> None:
             ok, response = await graphql(
                 schema,
                 {
-                    "query": """query($source: OutputSource!) { outputPage(source: $source) {
-                        type rows { key value } total offset hasMore
-                    } }""",
-                    "variables": {"source": {"cid": overview["resultCid"]}},
+                    "query": """query($source: OutputSource!, $sort: OutputSort) {
+                        outputPage(source: $source, sort: $sort) {
+                            type rows { key value } total offset hasMore
+                        }
+                    }""",
+                    "variables": {
+                        "source": {"cid": overview["resultCid"]},
+                        "sort": {"key": "value:", "direction": "asc"},
+                    },
                 },
                 context_value={
                     "reader": ViewerReader(
@@ -1094,6 +1100,22 @@ async def test_paging_contracts_reject_invalid_graphql(query, variables, message
     # Validation must fail before a resolver needs a client or loads any rows.
     _, result = await graphql(build_schema(), {"query": query, "variables": variables})
     assert any(message in error["message"] for error in result["errors"]), result
+
+
+def test_schema_enums_accept_their_values_as_variables():
+    # The viewer sends enums as query variables, such as an `OutputSort`'s direction. GraphQL
+    # coerces a variable with `coerce_input_value`. Ariadne replaces each enum's `parse_value`, so
+    # a graphql-core release that calls it differently can reject every valid value.
+    schema = build_schema()
+    enums = [
+        type_
+        for type_ in schema.type_map.values()
+        if isinstance(type_, GraphQLEnumType) and not is_introspection_type(type_)
+    ]
+    assert {enum.name for enum in enums} >= {"SortDirection", "JobState", "StepState"}
+    for enum in enums:
+        for name, value in enum.values.items():
+            assert coerce_input_value(name, enum) == value.value, (enum.name, name)
 
 
 # ---- the view bundle: GET /api/views/{name} ----

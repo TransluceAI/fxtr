@@ -27,8 +27,10 @@ interface Options {
    *  measure too: a failed invocation's `data-failure`, a running one's that shows its preview
    *  across them `data-preview`). */
   body: RefObject<HTMLTableSectionElement>
-  /** The width of fixed columns after the sized ones (the expand buttons'), left out of the width
-   *  the defaults share. */
+  /** How many fixed columns come before the sized ones (a leading column of buttons). */
+  leading: number
+  /** The width of fixed columns around the sized ones (a leading column's, the expand buttons'),
+   *  left out of the width the defaults share. */
   reserved: number
 }
 
@@ -39,7 +41,7 @@ interface Options {
  * width it was resized to by hand. A column being resized snaps to its default within `SNAP_PX`,
  * and while it is wider than its default, `guide` is where that is.
  */
-export function useColumnWidths({ grid, columns, hasRows, scroller, headRow, body, reserved }: Options) {
+export function useColumnWidths({ grid, columns, hasRows, scroller, headRow, body, leading, reserved }: Options) {
   const [resized, setResized] = useState<Record<string, number>>({})
   const [content, setContent] = useState<Record<string, number>>({})
   const [tableWidth, setTableWidth] = useState(0)
@@ -72,7 +74,7 @@ export function useColumnWidths({ grid, columns, hasRows, scroller, headRow, bod
     if (rows.length === 0) return
     const next = { ...content }
     for (const column of unmeasured) {
-      const index = columns.indexOf(column)
+      const index = leading + columns.indexOf(column)
       next[column.key] = Math.max(
         contentWidth(head.cells[index]!, '[data-fit]') + HEAD_CHROME,
         ...rows.map((row) => cellWidth(row.cells[index]!)),

@@ -264,8 +264,7 @@ class OciRemote(Remote):
         self.registry = registry
         self.annotations = dict(annotations or {})
 
-    async def check_push(self, tags: Sequence[str], visibility: str | None) -> None:
-        await super().check_push(tags, visibility)
+    async def check_push(self, tags: Sequence[str]) -> None:
         for tag in tags:
             check_tag(tag)
 
@@ -277,7 +276,6 @@ class OciRemote(Remote):
         path: Path,
         *,
         tags: Sequence[str],
-        visibility: str | None,
     ) -> PushedJob:
         job = file.record.job
         pushed_tags = tuple(tags) or (

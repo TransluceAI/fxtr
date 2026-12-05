@@ -18,7 +18,7 @@ from typing import Any
 import anyio
 import pytest
 from frozendict import frozendict
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from fxtr.core.entities import BoundID
 from fxtr.entity_defns.array import Array, ArrayType
@@ -647,3 +647,40 @@ def a_client(
         verify_environment=verify_environment,
         handle_sigint=False,
     )
+
+
+def entity_queries(database: Database) -> list[list[bytes]]:
+    """Record the queries that a ``Database`` runs on the ``entities`` table from now on.
+
+    Returns:
+        A list that grows as the ``Database`` runs statements. Each ``SELECT`` on the ``entities``
+        table adds one item: the content IDs that the ``SELECT`` asks for. A load that an entity
+        store serves from memory runs no statement, so that load adds nothing.
+    """
+    queries: list[list[bytes]] = []
+
+    def collect(value: Any, into: list[bytes]) -> None:
+        if isinstance(value, bytes):
+            into.append(value)
+        elif isinstance(value, (list, tuple)):
+            for each in value:
+                collect(each, into)
+        elif isinstance(value, Mapping):
+            collect(list(value.values()), into)
+
+    def before_execute(
+        connection: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "FROM entities" in statement:
+            asked: list[bytes] = []
+            collect(parameters, asked)
+            queries.append(asked)
+
+    event.listen(database.engine.sync_engine, "before_cursor_execute", before_execute)
+    return queries
+
+
+def queried_cids(queries: list[list[bytes]]) -> list[bytes]:
+    """The content IDs that the queries of :func:`entity_queries` asked for so far, in order.
+    An entity that two queries asked for is in the list twice."""
+    return [cid for query in queries for cid in query]

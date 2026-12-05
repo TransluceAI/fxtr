@@ -7,11 +7,15 @@ and when, is the one piece of sequencing above a run, and it lives here, once, i
 :func:`drive_workflow_attempt`, so that a run never starts runs.
 
 How a run is executed is the **executor's** business, behind one seam: a :data:`RunExecutor` is
-a callable that executes one run session until it has ended, however that happens. In process,
-the executor runs the body in the current task (``run_assignment`` over the run, see
-:mod:`fxtr.runner.worker`); a multiplexed host's executor sends the run's assignment to a worker
-elsewhere and awaits its completion. The driver, the attempt task around it, and the runner are
-written over the seam, so the two never differ in what a body's execution means.
+a callable that executes one run session until it has ended, however that happens. The only
+executor is :func:`in_process_executor`. It runs the body in the current task (``run_assignment``
+over the run, see :mod:`fxtr.runner.worker`). The driver, the attempt task around it, and the
+runner use only the seam. Thus a body's execution means the same thing with any executor.
+
+**Stopping a body.** The driver owns the runs that it executes. To stop a body, a backend cancels
+the scope that :func:`drive_workflow_attempt` runs in. The cancellation goes out through the
+executor and through the driver, so no verification run starts after it. The run does not report
+this end, because the host caused it.
 """
 
 from __future__ import annotations

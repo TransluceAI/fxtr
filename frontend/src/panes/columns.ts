@@ -229,6 +229,21 @@ export function closePanels(columns: Columns, ids: ReadonlySet<string>, spare?: 
   }))
 }
 
+/** Close every browsing panel, and keep the pinned ones. A pinned panel then follows the open
+ *  panel before it, or the roots. `columns` itself when every panel is pinned. */
+export function closeBrowsing(columns: Columns): Columns {
+  const browsing = allPanels(columns).filter((panel) => !panel.pinned)
+  return browsing.length === 0 ? columns : closePanels(columns, new Set(browsing.map((panel) => panel.id)))
+}
+
+/** Close the last browsing panel in the sequence (usually the one opened last), and keep the pinned
+ *  ones. Nothing follows it, since no browsing panel comes after it. `columns` itself when every
+ *  panel is pinned. */
+export function closeLastBrowsing(columns: Columns): Columns {
+  const last = sequence(columns).filter((panel) => !panel.pinned).at(-1)
+  return last === undefined ? columns : closePanels(columns, new Set([last.id]))
+}
+
 /** Pin a panel where it is in the sequence, storing `stored`: its address whole and every binding
  *  it has now. Its history is dropped, since what it stored was relative to the panel before it.
  *  There is no unpinning: a pinned panel's place in the sequence says only when it was opened, not

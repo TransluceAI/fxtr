@@ -132,25 +132,31 @@ describe('a card head’s status', () => {
     return host.textContent
   }
 
-  it('says only the percentage while all is well', () => {
+  it('says the percentage and how many are running while all is well', () => {
     const now = Date.now()
     expect(show(step(counts({total: 200, done: 86, running: 4, queued: 110}),
-      {firstStartedAt: now - 60_000, lastFinishedAt: now - 500, finished: 86, oldestRunningSince: now - 3_000}))).toBe('43%')
+      {firstStartedAt: now - 60_000, lastFinishedAt: now - 500, finished: 86, oldestRunningSince: now - 3_000}))).toBe('43% · 4 running')
+    // Nothing running, the rest queued: keep the zero visible.
+    expect(show(step(counts({total: 200, done: 86, queued: 114}), {}))).toBe('43% · 0 running')
   })
 
-  it('says only the percentage for a quiet run, and names failures out of how many once common', () => {
+  it('says the same for a quiet run, and names failures out of how many once common', () => {
     const now = Date.now()
     expect(show(step(counts({total: 200, done: 86, running: 4, queued: 110}),
       {firstStartedAt: now - 120_000, lastFinishedAt: now - 60_000, finished: 86, oldestRunningSince: now - 70_000})))
-      .toBe('43%')
-    expect(show(step(counts({total: 200, done: 60, failed: 4, running: 4, queued: 132}), {}))).toBe('32% · 4 failed')
-    expect(show(step(counts({total: 200, done: 20, failed: 40, running: 4, queued: 136}), {}))).toBe('30% · 40 of 60 failed')
+      .toBe('43% · 4 running')
+    expect(show(step(counts({total: 200, done: 60, failed: 4, running: 4, queued: 132}), {}))).toBe('32% · 4 running · 4 failed')
+    expect(show(step(counts({total: 200, done: 20, failed: 40, running: 4, queued: 136}), {}))).toBe('30% · 4 running · 40 of 60 failed')
   })
 
-  it('says done, waiting, or a run of one’s state in place of a percentage', () => {
+  it('omits idle counts and shows active counts even for a single invocation', () => {
     expect(show(step(counts({total: 200, done: 200}), {}))).toBe('done')
     expect(show(step(counts({total: 200, done: 190, failed: 10}), {}))).toBe('done · 10 failed')
     expect(show(step(counts({total: 0}), {}))).toBe('waiting')
-    expect(show(step(counts({total: 1, running: 1}), {oldestRunningSince: Date.now() - 134_000}))).toBe('running · 2m14s')
+    expect(show(step(counts({total: 1, running: 1}), {oldestRunningSince: Date.now() - 134_000}))).toBe('0% · 1 running')
+    expect(show(step(counts({total: 1, queued: 1}), {}))).toBe('0% · 0 running')
+    expect(show(step(counts({total: 1, done: 1}), {}))).toBe('done')
+    expect(show(step(counts({total: 1, failed: 1}), {}))).toBe('done · 1 of 1 failed')
+    expect(show(step(counts({total: 1, stopped: 1}), {}))).toBe('0% · 1 stopped')
   })
 })

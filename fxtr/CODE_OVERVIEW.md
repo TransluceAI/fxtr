@@ -241,7 +241,7 @@ the anyio backend and a per-test timeout. Each group's owner describes its files
   decorator overloads give and `run_step`/`run_child_workflow` return.
 - `test_runner_*.py` other than the Postgres ones, `test_workflow_queries.py`,
   `test_semantics_reference.py` (the reference examples of a correct execution, run on every
-  backend in `reference_backends.py`), and `runs_testing.py` / `remote_testing.py`: the runner
+  backend in `reference_backends.py`), and `runs_testing.py`: the runner
   (`runner/CODE_OVERVIEW.md`).
 - `test_runner_postgres_*.py` and `postgres_testing.py`: the Postgres runner
   (`runner/postgres/CODE_OVERVIEW.md`); `test_debug_web_*.py` and

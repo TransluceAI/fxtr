@@ -1,0 +1,652 @@
+{
+  "about": "Messages, the lines of each that can be cited, and the paths of their tool calls' arguments shown below. behaviors' message_lines and _arguments_below, and the viewer's citedLineCount and argumentsBelow, must agree on them. Each block is a text block, a tool call or a reasoning block; the tests fill in the other fields. `reasoning_lines`, where a case has it, lists the lines of the message's reasoning that can be cited (behaviors' message_lines and the viewer's citableLines and citedLineCount, each with kind R); a case without it has none. `anchors` lists spans that anchors name in lines of text: whether behaviors' validator accepts each, and the part of each picked line the viewer highlights, as [from, to] in code points. When the validator does not accept the anchors, the viewer highlights whole lines. Every non-empty anchor in these cases is at least 5 characters, the shortest the validator accepts; the viewer does not check length. An empty anchor is the edge of its line.",
+  "cases": [
+    {
+      "name": "text, and a call with no argument shown below",
+      "content": [
+        {
+          "type": "text",
+          "text": "Running the tests.\n\n  \nThen fixing."
+        },
+        {
+          "type": "tool_use",
+          "name": "run",
+          "input": {
+            "cmd": "pytest",
+            "timeout": 60
+          }
+        }
+      ],
+      "lines": [
+        "Running the tests.",
+        "Then fixing.",
+        "<tool call>run({\"cmd\":\"pytest\",\"timeout\":60})</tool call>"
+      ],
+      "paths": []
+    },
+    {
+      "name": "a call with no arguments",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "noop",
+          "input": {}
+        }
+      ],
+      "lines": [
+        "<tool call>noop({})</tool call>"
+      ],
+      "paths": []
+    },
+    {
+      "name": "empty lines, a line of spaces, a carriage return and a trailing newline",
+      "content": [
+        {
+          "type": "text",
+          "text": "Writing the script."
+        },
+        {
+          "type": "tool_use",
+          "name": "bash",
+          "input": {
+            "timeout": 600000,
+            "command": "cat > train.py <<'EOF'\r\nimport torch\r\n\r\n   \nloss = 0\nEOF\n"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Now running it."
+        }
+      ],
+      "lines": [
+        "Writing the script.",
+        "<tool call>bash({\"command\":\"<argument below>\",\"timeout\":600000})",
+        "cat > train.py <<'EOF'\r",
+        "import torch\r",
+        "loss = 0",
+        "EOF",
+        "Now running it."
+      ],
+      "paths": [
+        "command"
+      ]
+    },
+    {
+      "name": "keys taken in sorted order, not in the order written",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "edit",
+          "input": {
+            "path": "a.py",
+            "old_string": "x = 1\ny = 2",
+            "new_string": "x = 1\ny = 3"
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>edit({\"new_string\":\"<argument below>\",\"old_string\":\"<argument below>\",\"path\":\"a.py\"})",
+        "x = 1",
+        "y = 3",
+        "x = 1",
+        "y = 2"
+      ],
+      "paths": [
+        "new_string",
+        "old_string"
+      ]
+    },
+    {
+      "name": "an argument nested in a list and an object",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "multi_edit",
+          "input": {
+            "edits": [
+              {
+                "old_string": "a\nb",
+                "new_string": "c\nd"
+              },
+              {
+                "old_string": "one line",
+                "new_string": "e\nf"
+              }
+            ],
+            "path": "f.py"
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>multi_edit({\"edits\":[{\"new_string\":\"<argument below>\",\"old_string\":\"<argument below>\"},{\"new_string\":\"<argument below>\",\"old_string\":\"one line\"}],\"path\":\"f.py\"})",
+        "c",
+        "d",
+        "a",
+        "b",
+        "e",
+        "f"
+      ],
+      "paths": [
+        "edits[0].new_string",
+        "edits[0].old_string",
+        "edits[1].new_string"
+      ]
+    },
+    {
+      "name": "keys sorted by code point, not by UTF-16 unit",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "write",
+          "input": {
+            "😀": "smile\nface",
+            "￿": "last\nBMP",
+            "z": "z\nkey"
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>write({\"z\":\"<argument below>\",\"￿\":\"<argument below>\",\"😀\":\"<argument below>\"})",
+        "z",
+        "key",
+        "last",
+        "BMP",
+        "smile",
+        "face"
+      ],
+      "paths": [
+        "z",
+        "[\"￿\"]",
+        "[\"😀\"]"
+      ]
+    },
+    {
+      "name": "characters that Python's strip() and JavaScript's \\s disagree on",
+      "content": [
+        {
+          "type": "text",
+          "text": "a\n\u001c\n\n﻿\nb"
+        },
+        {
+          "type": "tool_use",
+          "name": "write",
+          "input": {
+            "text": "c\n\u001f\n﻿\nd"
+          }
+        }
+      ],
+      "lines": [
+        "a",
+        "﻿",
+        "b",
+        "<tool call>write({\"text\":\"<argument below>\"})",
+        "c",
+        "﻿",
+        "d"
+      ],
+      "paths": [
+        "text"
+      ]
+    },
+    {
+      "name": "a list of lists, and a string directly in a list",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "batch",
+          "input": {
+            "cells": [
+              [
+                "a\nb",
+                "one line"
+              ],
+              [
+                "c\nd"
+              ]
+            ],
+            "notes": [
+              "e\nf"
+            ]
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>batch({\"cells\":[[\"<argument below>\",\"one line\"],[\"<argument below>\"]],\"notes\":[\"<argument below>\"]})",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f"
+      ],
+      "paths": [
+        "cells[0][0]",
+        "cells[1][0]",
+        "notes[0]"
+      ]
+    },
+    {
+      "name": "an argument with no non-empty lines",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "write",
+          "input": {
+            "blank": "\n  \n",
+            "text": "g\nh"
+          }
+        },
+        {
+          "type": "text",
+          "text": "after"
+        }
+      ],
+      "lines": [
+        "<tool call>write({\"blank\":\"<argument below>\",\"text\":\"<argument below>\"})",
+        "g",
+        "h",
+        "after"
+      ],
+      "paths": [
+        "blank",
+        "text"
+      ]
+    },
+    {
+      "name": "keys that are not plain names: a dot, a newline, a tag's end, and none",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "odd",
+          "input": {
+            "a.b": "1\n2",
+            "a": {
+              "b": "3\n4"
+            },
+            "x\n<|L1|>y|>": "5\n6",
+            "": "7\n8",
+            "9x": "9\n10"
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>odd({\"\":\"<argument below>\",\"9x\":\"<argument below>\",\"a\":{\"b\":\"<argument below>\"},\"a.b\":\"<argument below>\",\"x\\n<|L1|>y|>\":\"<argument below>\"})",
+        "7",
+        "8",
+        "9",
+        "10",
+        "3",
+        "4",
+        "1",
+        "2",
+        "5",
+        "6"
+      ],
+      "paths": [
+        "[\"\"]",
+        "[\"9x\"]",
+        "a.b",
+        "[\"a.b\"]",
+        "[\"x\\n<\\u007cL1\\u007c>y\\u007c>\"]"
+      ]
+    },
+    {
+      "name": "a string argument longer than LONG_ARGUMENT_LENGTH code points, and one of exactly that many",
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "run",
+          "input": {
+            "long": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "short": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        }
+      ],
+      "lines": [
+        "<tool call>run({\"long\":\"<argument below>\",\"short\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\"})",
+        "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      ],
+      "paths": [
+        "long"
+      ]
+    },
+    {
+      "name": "reasoning with both texts, reasoning with no text, a redacted block, then text",
+      "content": [
+        {
+          "type": "reasoning",
+          "reasoning": "17*23 = 391\n\n  \n391 - 9 = 382",
+          "summary": "Computed 17*23 - 9.",
+          "redacted": false
+        },
+        {
+          "type": "reasoning",
+          "reasoning": null,
+          "summary": null,
+          "redacted": false
+        },
+        {
+          "type": "reasoning",
+          "reasoning": null,
+          "summary": null,
+          "redacted": true
+        },
+        {
+          "type": "reasoning",
+          "reasoning": null,
+          "summary": "Checked the answer.",
+          "redacted": false
+        },
+        {
+          "type": "text",
+          "text": "382"
+        }
+      ],
+      "lines": [
+        "382"
+      ],
+      "reasoning_lines": [
+        "17*23 = 391",
+        "391 - 9 = 382",
+        "Computed 17*23 - 9.",
+        "Checked the answer."
+      ],
+      "paths": []
+    }
+  ],
+  "anchors": [
+    {
+      "name": "a span inside one line, with brackets in the anchors",
+      "lines": [
+        "a = te['labels']; b = np.concatenate([x, y]); c = 1"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "te['labels']",
+        "y]); "
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          4,
+          46
+        ]
+      ]
+    },
+    {
+      "name": "a span across lines",
+      "lines": [
+        "first line here",
+        "middle",
+        "last line ends"
+      ],
+      "picked": [
+        0,
+        2
+      ],
+      "anchors": [
+        "line here",
+        "last line"
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          6,
+          15
+        ],
+        [
+          0,
+          6
+        ],
+        [
+          0,
+          9
+        ]
+      ]
+    },
+    {
+      "name": "a start anchor that is in the line more than once",
+      "lines": [
+        "np.co np.co np.co"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "np.co",
+        "np.co"
+      ],
+      "accepted": false,
+      "ranges": [
+        [
+          0,
+          17
+        ]
+      ]
+    },
+    {
+      "name": "anchors after characters outside the Basic Multilingual Plane, counted in code points",
+      "lines": [
+        "😀😀 start here 😀 end 😀"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "start here",
+        "end 😀"
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          3,
+          21
+        ]
+      ]
+    },
+    {
+      "name": "an end anchor before the start anchor",
+      "lines": [
+        "end first then start here"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "start here",
+        "end first"
+      ],
+      "accepted": false,
+      "ranges": [
+        [
+          0,
+          25
+        ]
+      ]
+    },
+    {
+      "name": "one anchor, which is both the start and the end",
+      "lines": [
+        "x = yt_test_labels + 1"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "yt_test_labels",
+        "yt_test_labels"
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          4,
+          18
+        ]
+      ]
+    },
+    {
+      "name": "an anchor that matches twice, once cutting a number short: the whole match wins",
+      "lines": [
+        "print('epoch 1'); x = 1; print('epoch 10'); y = 2"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "print('epoch 1",
+        "x = 1;"
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          0,
+          24
+        ]
+      ]
+    },
+    {
+      "name": "an anchor that matches twice, neither cutting a word: still not accepted",
+      "lines": [
+        "run(a); run(a); done."
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "run(a)",
+        "done."
+      ],
+      "accepted": false,
+      "ranges": [
+        [
+          0,
+          21
+        ]
+      ]
+    },
+    {
+      "name": "a match that cuts a word at its start is not whole",
+      "lines": [
+        "subtotal = 1; total = 2; end."
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "total = ",
+        "= 2; end."
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          14,
+          29
+        ]
+      ]
+    },
+    {
+      "name": "empty anchors at the edges of a line that has no other anchor",
+      "lines": [
+        "\"x\""
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "",
+        ""
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          0,
+          3
+        ]
+      ]
+    },
+    {
+      "name": "empty anchors where each anchor at the edge would match twice or hold a quote",
+      "lines": [
+        "abcde\"abcde"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "",
+        ""
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          0,
+          11
+        ]
+      ]
+    },
+    {
+      "name": "an empty start anchor and a non-empty end anchor, across lines",
+      "lines": [
+        "\"q\" starts here",
+        "middle",
+        "last line ends"
+      ],
+      "picked": [
+        0,
+        2
+      ],
+      "anchors": [
+        "",
+        "last line"
+      ],
+      "accepted": true,
+      "ranges": [
+        [
+          0,
+          15
+        ],
+        [
+          0,
+          6
+        ],
+        [
+          0,
+          9
+        ]
+      ]
+    },
+    {
+      "name": "an empty anchor where the line has another anchor at that edge",
+      "lines": [
+        "hello world"
+      ],
+      "picked": [
+        0,
+        0
+      ],
+      "anchors": [
+        "",
+        ""
+      ],
+      "accepted": false,
+      "ranges": [
+        [
+          0,
+          11
+        ]
+      ]
+    }
+  ]
+}

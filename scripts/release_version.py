@@ -57,8 +57,10 @@ PYPROJECTS = {
 
 # A PEP 440 public version without an epoch or local part, e.g. 0.1.0, 0.1.0a1, 0.1.0rc2.
 VERSION = re.compile(r"\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?")
-# behaviors' dependency on fxtr, as it is written in its pyproject.toml.
-FXTR_REQUIREMENT = re.compile(r'"fxtr(?P<spec>[^"]*)"')
+# behaviors' dependency on fxtr, as it is written in its pyproject.toml. The spec starts with a
+# comparison operator, so that quoted names such as the entry-point group "fxtr.citation_formats"
+# do not match.
+FXTR_REQUIREMENT = re.compile(r'"fxtr(?P<spec>[<>=!~][^"]*)"')
 
 
 def project_version(package: str) -> str:

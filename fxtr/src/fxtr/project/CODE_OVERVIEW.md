@@ -22,6 +22,11 @@ project/
 ├── environment.py   Environment (locate the project, pin the code, check the venv, find
 │                    commits, read a file at a commit, push and fetch commits),
 │                    Pin, Problem, LocalEnvironment over git, jj, and uv
+├── citation_formats.py  the citation formats a project's citations are written in:
+│                    CitationFormat (what fxtr reads of behaviors' CustomFormat),
+│                    find_citation_formats (in [tool.fxtr] modules and the entry points),
+│                    citation_format_for_type (the named one, else the default, else the one
+│                    format that cites the type); standard library only
 ├── code_version.py  CodeVersion: the code a process ran a job at (the pinned commit, the project,
 │                    the environment check, where each runnable function is); function_sources
 ├── client.py        ProjectClient and JobHandle, the interface user code talks to (and, optional,
@@ -43,8 +48,10 @@ project/
 ├── viewer.py        where the project's `fxtr view` runs: its record (.fxtr/viewer.json in the
 │                    project root, gitignored, kept after shutdown), recorded_viewer (the last
 │                    successful address for this identity), find_viewer (by the viewer's /api/info),
+│                    viewer requests use the discovered address and decline redirects,
 │                    project_identity (root, schema, opaque database-target fingerprint),
-│                    job_url, announce_job (tells the viewer's open pages), open_job (a new tab)
+│                    job_url, announce_job (tells the viewer's open pages, with panels to show
+│                    for `fxtr jobs open`), open_job (a new tab, at a job or a link's fragment)
 │                    (stdlib only)
 ├── formatting.py    status (with cache conflicts grouped by pattern), cache adoption reports,
 │                    array, type, schema, and id text output
@@ -189,7 +196,8 @@ details are in `views.py`'s and `ts_packages.py`'s docstrings.
 
 **A new project is written from a template.** `fxtr new DIR` (`new.py`) writes an empty project:
 `pyproject.toml` with an empty `[tool.fxtr] modules` list, a Python package under `src/`, a
-`.gitignore`, a `.env` with empty API-key placeholders, a README, and an empty renderer bundle.
+`.gitignore`, a `.env` with empty API-key placeholders, a README, and an empty
+renderer bundle.
 `--example`
 (`write_project(example=True)`) adds `experiment.py`
 with the greeting entity, step, and workflow, a `launch.py` running it as a Postgres job,
@@ -222,8 +230,10 @@ The basic example and template launchers call `launch_cli` with its defaults and
 argument parsing. This synchronous entry point manages the event loop, opens a local Postgres client,
 and calls `run_job`.
 `launch_cli` manages its client with `open_local_client`, passing the
-environment-verification setting and optional `max_concurrency` step limit (the runner's default
-when omitted). `cli.py` defines the `fxtr run` / `resume` flags, opens through
+environment-verification setting, the optional `max_concurrency` step limit (the runner's default
+when omitted; `--max-concurrency` on `fxtr run` and `fxtr resume`), and `workers`, the number of
+processes that run steps (`--workers` on `fxtr run` and `fxtr resume`; see the runner's overview). `cli.py` defines the `fxtr run` / `resume` flags,
+opens through
 the same function, resolves its inputs, and calls the async execution API. Async callers keep
 their client open around `run_job` and can reuse it for multiple jobs. `run_job` accepts
 a workflow object or registered name and submits through the public `ProjectClient` interface;
@@ -282,7 +292,12 @@ job attempt the call creates overwrites the cache conflicts it finds with comple
 and `push|pull|remote|hub` (over `remotes/`). Every job, cache, `push|pull`, and `init` command
 opens the local client of the project the working directory (or `--project`)
 is in and uses only the `ProjectClient` interface after that, so what it prints is what any
-client could report; `view` is the one local-only command, serving `runner/postgres/debug_web/`,
+client could report. The read commands, `jobs steps|output|invocation|code|link|open` and
+`entities show`, open the local client too, but read through the job inspector of
+`runner/postgres/debug_web/` (`job_inspector.py`), the viewer's own reads: each calls one
+method and prints its answer as one JSON object (`_inspect`). `--key DIM=VALUE` and
+`--contains NAME=TEXT` are parsed into the inspector's keys and filters (`_keys`, `_contains`).
+`view` is the local-only command, serving `runner/postgres/debug_web/`,
 and `new`, `views vendor`, and `views build` open no client at all (`new` writes a project that has
 no database yet; `views vendor` only copies renderer packages; `views build` needs only
 `[tool.fxtr.views]`; `remote` and `hub` edit configuration files and
@@ -343,6 +358,9 @@ pass their own client opener.
   enclosing workspaces; `fxtr new`'s output; opt-in (`FXTR_TEST_EXAMPLE_PROJECT=1` and a test
   database), a project written, synced (pinned to the repository's `uv.lock`), committed, and run
   as a job through `uv run python launch.py`.
+- `tests/test_project_citation_formats.py`: formats found in a project's modules and in entry
+  points, once each, and refused for a name clash, an entry point not named for its format, and
+  a module that does not import; the format chosen by name, by the default, and by type.
 - `tests/test_project_viewer.py`: the viewer's record, finding the project's viewer by
   `/api/info` (another project's viewer and a dead viewer's record ignored), announcing a launch,
   and a launch showing its job in the viewer's open pages or a new tab when none heard it, or

@@ -63,10 +63,10 @@ def test_launch_cli_uses_direct_options_without_parsing_the_callers_arguments(
 
     @asynccontextmanager
     async def open_client(
-        anchor: str | Path, *, verify_environment: bool, max_concurrency: int | None
+        anchor: str | Path, *, verify_environment: bool, max_concurrency: int | None, workers: int
     ) -> AsyncIterator[object]:
         assert anchor == __file__ and not verify_environment
-        assert max_concurrency == 3
+        assert max_concurrency == 3 and workers == 4
         yield client
 
     async def on_result(storage: FxtrEntityStorage, result: Array[Any]) -> None:
@@ -83,15 +83,18 @@ def test_launch_cli_uses_direct_options_without_parsing_the_callers_arguments(
         write,
         inputs,
         anchor=__file__,
+        root="notes-v1",
         allow_staged=True,
         verify_environment=False,
         max_concurrency=3,
+        workers=4,
         overwrite_cache_conflicts=True,
         on_result=on_result,
         open_browser=False,
     )
     assert calls == [
         {
+            "root": "notes-v1",
             "allow_staged": True,
             "overwrite_cache_conflicts": True,
             "on_result": on_result,
@@ -112,11 +115,11 @@ def test_example_launchers_use_postgres_defaults_and_close_the_client(
 
     @asynccontextmanager
     async def open_client(
-        anchor: str | Path, *, verify_environment: bool, max_concurrency: int | None
+        anchor: str | Path, *, verify_environment: bool, max_concurrency: int | None, workers: int
     ) -> AsyncIterator[object]:
         assert anchor == str(script)
         assert verify_environment
-        assert max_concurrency is None
+        assert max_concurrency is None and workers == 1
         events.append("open")
         try:
             yield client
@@ -143,7 +146,12 @@ def test_example_launchers_use_postgres_defaults_and_close_the_client(
     else:
         runpy.run_path(str(script), run_name="__main__")
     assert calls == [
-        {"allow_staged": False, "overwrite_cache_conflicts": False, "open_browser": True}
+        {
+            "root": "root",
+            "allow_staged": False,
+            "overwrite_cache_conflicts": False,
+            "open_browser": True,
+        }
     ]
     assert events == ["open", "run", "close"]
 
@@ -222,6 +230,7 @@ def test_configurable_launchers_preserve_options_and_close_the_client(
         workflow: Any,
         inputs: dict[str, Array[Any]],
         *,
+        root: str,
         allow_staged: bool,
         overwrite_cache_conflicts: bool,
         on_result: running.ResultHandler,
@@ -230,6 +239,7 @@ def test_configurable_launchers_preserve_options_and_close_the_client(
         assert actual_client is client
         assert open_browser
         assert workflow.name == ("huge_grid_experiment" if huge else "slow_mapped_experiment")
+        assert root == "root"
         assert allow_staged is custom
         assert not overwrite_cache_conflicts
         assert events == ["open"]
@@ -266,6 +276,8 @@ def test_configurable_launchers_preserve_options_and_close_the_client(
 def test_local_client_rejects_nonpositive_concurrency(max_concurrency: int) -> None:
     with pytest.raises(ValueError, match="max_concurrency must be positive"):
         running.open_local_client(__file__, max_concurrency=max_concurrency)
+    with pytest.raises(ValueError, match="workers must be positive"):
+        running.open_local_client(__file__, workers=max_concurrency)
 
 
 @pytest.mark.anyio

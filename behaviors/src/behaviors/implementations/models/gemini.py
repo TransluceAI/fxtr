@@ -7,8 +7,9 @@ its own types, so instead of wrapping it the module carries a small native clien
 (``GeminiClient``) with the slice of a provider SDK client the shared transport uses
 (``_raw_stream.SdkClient``): the API key as ``x-goog-api-key``, the base URL, and an httpx2 client.
 
-Requests always stream (``streamGenerateContent?alt=sse``); ``generate`` is
-``generate_with_events`` with no callback. Failures are returned as ``ModelCallFailure`` data,
+Requests stream (``streamGenerateContent?alt=sse``), except from ``generate`` on an instance
+built with ``stream_in_generate=False``, which calls ``generateContent`` for one whole response.
+Failures are returned as ``ModelCallFailure`` data,
 never raised. Rendering and parsing rules are documented on the codec
 (``behaviors.implementations.dialects.gemini_generate_content``).
 
@@ -275,8 +276,15 @@ def _report(adaptation: str, model: str) -> None:
 class GeminiGenerateContentAPI:
     """A ``StreamingModelAPI`` serving one model over the Gemini API.
 
-    Attributes are fixed at construction: the model and the client (or the credentials to build
-    one). What is learned from the provider is described in the module docstring; it applies to
+    Attributes are fixed at construction: the model, the client (or the credentials to build
+    one), and ``stream_in_generate``.
+
+    ``stream_in_generate`` sets whether ``generate`` receives the model's response as a stream.
+    A stream costs more CPU per call, because each event arrives in its own network read. A plain
+    request waits for the whole response under one read timeout, so a long call can time out.
+    ``generate_with_events`` always streams.
+
+    What is learned from the provider is described in the module docstring; it applies to
     requests this instance renders, never to a raw forwarded request.
     """
 
@@ -287,10 +295,12 @@ class GeminiGenerateContentAPI:
         client: GeminiClient | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
         self._model = model
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or GeminiClient(api_key=api_key, base_url=base_url)
         self._codec = GeminiGenerateContentCodec(model=model)
@@ -318,7 +328,7 @@ class GeminiGenerateContentAPI:
     async def generate(self, request: ModelRequest) -> ModelResponse | ModelCallFailure:
         """See `ModelAPI.generate`. The request's `adaptation_policy` decides what adapting it to
         the dialect may change."""
-        return await self.generate_with_events(request, _noop_callback)
+        return await self._call(request, _noop_callback, streaming=self._stream_in_generate)
 
     async def generate_with_events(
         self,
@@ -326,6 +336,11 @@ class GeminiGenerateContentAPI:
         callback: StreamEventCallback,
     ) -> ModelResponse | ModelCallFailure:
         """See `StreamingModelAPI.generate_with_events`."""
+        return await self._call(request, callback, streaming=True)
+
+    async def _call(
+        self, request: ModelRequest, callback: StreamEventCallback, *, streaming: bool
+    ) -> ModelResponse | ModelCallFailure:
         return await call_and_decode(
             self._client,
             codec=self._codec,
@@ -333,6 +348,7 @@ class GeminiGenerateContentAPI:
             request=request,
             options_type=_RequestOptions,
             callback=callback,
+            streaming=streaming,
             workarounds=self._workarounds,
         )
 
@@ -364,9 +380,11 @@ class GeminiGenerateContentProvider:
         client: GeminiClient | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        stream_in_generate: bool = True,
     ):
         if client is not None and (api_key is not None or base_url is not None):
             raise ValueError("pass either a client or api_key/base_url, not both")
+        self._stream_in_generate = stream_in_generate
         self._owns_client = client is None
         self._client = client or GeminiClient(api_key=api_key, base_url=base_url)
         self._apis: dict[str, GeminiGenerateContentAPI] = {}
@@ -379,7 +397,9 @@ class GeminiGenerateContentProvider:
     def get_model_api(self, model_id: str) -> GeminiGenerateContentAPI:
         api = self._apis.get(model_id)
         if api is None:
-            api = GeminiGenerateContentAPI(model_id, client=self._client)
+            api = GeminiGenerateContentAPI(
+                model_id, client=self._client, stream_in_generate=self._stream_in_generate
+            )
             self._apis[model_id] = api
         return api
 

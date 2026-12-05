@@ -31,7 +31,10 @@
  *
  * A **relative address** (`Rel`) is what links and browsing panels store: a view, and a location
  * relative to the location of the view before it (`RelLocation`): none (the same), `.field…` (a
- * field path below it), `../step…` (a sibling step), or an absolute one.
+ * field path below it), `../step…` (a sibling step), or an absolute one. A view of no location (a
+ * page, the experiment) is written with none as well, so the text of one reads as the same
+ * location; it names none whatever it follows, which only its view says (`resolve.ts`'s
+ * `relLocation`).
  */
 
 import { shortCid, type ParamValue } from 'fxtr-view'

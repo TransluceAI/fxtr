@@ -15,6 +15,7 @@ from postgres_testing import (
     active,
     request,
     running_root,
+    set_attempt_state,
     start_root,
     start_step,
 )
@@ -33,9 +34,11 @@ from fxtr.runner.postgres.attempts import (  # noqa: E402
     Failed,
     Observe,
     StepAttempt,
+    close_group_as_completed,
 )
 from fxtr.runner.postgres.database import Database  # noqa: E402
 from fxtr.runner.postgres.entities import PostgresEntityStorage  # noqa: E402
+from fxtr.runner.postgres.execution import StaleAttemptError  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 
@@ -190,3 +193,40 @@ async def test_an_observe_handed_over_while_the_attempt_lives_waits_for_the_eval
     item = Observe(NODE)
     attempt.add_observe(item)
     assert attempt.pending_observes == [item] and not item.done.is_set()
+
+
+# ---- writing the completions of several step attempts ----
+
+
+async def test_a_stale_attempt_does_not_stop_the_completions_written_with_it(
+    database: Database,
+) -> None:
+    """Two step attempts finish together, and someone else closed one of them first. The other
+    one completes. The closed one gets a ``StaleAttemptError`` to raise in its own task."""
+    job_id, root_attempt = await running_root(database)
+    attempts: list[StepAttempt] = []
+    for key in ("kept", "closed"):
+        await request(database, job_id, root_attempt, key, await a_request(database, 1))
+        started = await start_step(database, job_id, key)
+        assert started is not None
+        attempts.append(
+            StepAttempt(
+                id=started.attempt.id,
+                cache_key=key,
+                assignment=StepAssignment(
+                    attempt_id=started.attempt.id, step_name="s", cache_key=key, inputs=frozendict()
+                ),
+                entities=PostgresEntityStorage(database),
+                _database=database,
+                _on_change=lambda a: None,
+            )
+        )
+    kept, closed = attempts
+    await set_attempt_state(database, closed.id, "abandoned")
+    completions = [
+        (attempt, await attempt.entities.store(Array.scalar(5, int))) for attempt in attempts
+    ]
+    answers = await close_group_as_completed(database, completions)
+    assert answers[0] is None and isinstance(answers[1], StaleAttemptError)
+    assert (await state_of(database, kept)).state == "completed"
+    assert (await state_of(database, closed)).state == "abandoned"

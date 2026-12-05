@@ -195,7 +195,8 @@ def _response_texts(response: ModelResponse) -> tuple[str, str | None]:
             if isinstance(block, ContentText):
                 text_parts.append(block.text)
             elif isinstance(block, ContentReasoning):
-                thinking_parts.append(block.text)
+                # The model's own reasoning when the block has it, and the summary otherwise.
+                thinking_parts.append(block.reasoning or block.summary or "")
     thinking = "".join(thinking_parts)
     return "".join(text_parts).strip(), thinking or None
 

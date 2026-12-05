@@ -51,6 +51,7 @@ from fxtr.project.client import (
 )
 from fxtr.project.formatting import conflict_patterns, format_array, print_job_status
 from fxtr.project.viewer import announce_job, browser_disabled, job_url, open_job
+from fxtr.runner.limits import DEFAULT_WORKERS
 
 type ResultHandler = Callable[[FxtrEntityStorage, Array[Any]], Awaitable[None]]
 
@@ -65,15 +66,20 @@ def open_local_client(
     *,
     verify_environment: bool = True,
     max_concurrency: int | None = None,
+    workers: int = DEFAULT_WORKERS,
 ) -> AbstractAsyncContextManager[ProjectClient]:
     """Open the client for a project anchor (the working directory when omitted).
 
-    ``max_concurrency`` limits concurrent steps; ``None`` uses the runner's default.
+    ``max_concurrency`` limits concurrent steps, in all workers; ``None`` uses the runner's
+    default. ``workers`` is how many processes run step bodies: with more than 1, the client
+    runs them in that many worker processes (see :class:`~fxtr.runner.worker_pool.WorkerPool`).
     The runner extra is imported here. A missing dependency raises ``ProjectClientError`` with
     the extra to install; both the CLI and Python launchers use this opener.
     """
     if max_concurrency is not None and max_concurrency < 1:
         raise ValueError("max_concurrency must be positive")
+    if workers < 1:
+        raise ValueError("workers must be positive")
     try:
         from fxtr.runner.postgres.client import LocalProjectClient
         from fxtr.runner.postgres.runner import RunLimits
@@ -81,7 +87,11 @@ def open_local_client(
         raise ProjectClientError(
             f"the local client needs fxtr's runner extra (fxtr[runner]): {exc}"
         ) from None
-    limits = RunLimits() if max_concurrency is None else RunLimits(steps=max_concurrency)
+    limits = (
+        RunLimits(workers=workers)
+        if max_concurrency is None
+        else RunLimits(steps=max_concurrency, workers=workers)
+    )
     return LocalProjectClient.from_project(
         project, verify_environment=verify_environment, limits=limits
     )
@@ -202,9 +212,11 @@ def launch_cli(
     inputs: Mapping[str, Array[Any]] = frozendict(),
     *,
     anchor: str | Path,
+    root: str = "root",
     allow_staged: bool = False,
     verify_environment: bool = True,
     max_concurrency: int | None = None,
+    workers: int = DEFAULT_WORKERS,
     overwrite_cache_conflicts: bool = False,
     on_result: ResultHandler = _print_result,
     open_browser: bool = True,
@@ -215,19 +227,24 @@ def launch_cli(
     entry point owns the event loop and the local client's lifetime. A stopped job is reported
     and exits with status 1. ``on_result`` customizes result output while the client is open.
     ``max_concurrency`` limits concurrent steps; ``None`` uses the runner's default.
+    ``workers`` is how many processes run step bodies (as for :func:`open_local_client`).
     ``open_browser=False`` only prints the job's link instead of also showing it in the viewer.
-    ``overwrite_cache_conflicts`` is as for :func:`run_job`. Async callers use ``run_job``
-    directly.
+    ``root`` and ``overwrite_cache_conflicts`` are as for :func:`run_job`. Async callers use
+    ``run_job`` directly.
     """
 
     async def launch_job() -> None:
         async with open_local_client(
-            anchor, verify_environment=verify_environment, max_concurrency=max_concurrency
+            anchor,
+            verify_environment=verify_environment,
+            max_concurrency=max_concurrency,
+            workers=workers,
         ) as client:
             await run_job(
                 client,
                 workflow,
                 inputs,
+                root=root,
                 allow_staged=allow_staged,
                 overwrite_cache_conflicts=overwrite_cache_conflicts,
                 on_result=on_result,

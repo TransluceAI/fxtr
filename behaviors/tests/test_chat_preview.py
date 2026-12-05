@@ -35,9 +35,10 @@ from behaviors.types.rollout import (
 from behaviors.types.streaming import (
     StreamEvent,
     StreamEventCallback,
-    StreamReasoningDelta,
     StreamReasoningStart,
     StreamReasoningState,
+    StreamReasoningSummaryDelta,
+    StreamReasoningTextDelta,
     StreamRestart,
     StreamTextDelta,
     StreamToolUseInputDelta,
@@ -74,11 +75,11 @@ def test_turns_and_deltas_fold_into_the_rollout_so_far() -> None:
     signature = DynamicData.from_tagged(AnthropicSignature(signature="sig"))
     feed(
         preview,
-        StreamReasoningStart(form="summary"),
-        StreamReasoningDelta(text="think"),
-        StreamReasoningDelta(text="ing"),
+        StreamReasoningStart(),
+        StreamReasoningSummaryDelta(text="think"),
+        StreamReasoningSummaryDelta(text="ing"),
         StreamReasoningState(state=signature),
-        StreamReasoningDelta(text="raw"),
+        StreamReasoningTextDelta(text="raw"),
         StreamTextDelta(text="Hel"),
         StreamTextDelta(text="lo"),
         StreamToolUseStart(index=0, id="call_1", name="search"),
@@ -86,8 +87,8 @@ def test_turns_and_deltas_fold_into_the_rollout_so_far() -> None:
     )
     tool = Partial(ContentToolUse, id="call_1", name="search")
     expected = in_flight(
-        ContentReasoning(text="thinking", form="summary", reasoning_state=signature),
-        ContentReasoning(text="raw", form="full"),
+        ContentReasoning(reasoning=None, summary="thinking", reasoning_state=signature),
+        ContentReasoning(reasoning="raw", summary=None),
         ContentText(text="Hello"),
         tool,
     )

@@ -54,6 +54,11 @@ export function mappedKeyOf(label: string): Record<string, KeyValue> {
   return key
 }
 
+/** The pathname of the level shown at `depth` of the breadcrumbs `trail`: the root's at 0. */
+export function levelPathname(root: string, trail: readonly { pathname: string }[], depth: number): string {
+  return depth > 0 ? trail[depth - 1]!.pathname : root
+}
+
 /** The levels from the root down to the workflow invocation at `pathname`, outermost first, as the
  *  breadcrumbs hold them; none for the root itself. A pathname is the root's, then `/` and a
  *  segment per level (a node's name, with its mapped key). */

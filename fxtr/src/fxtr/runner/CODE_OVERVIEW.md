@@ -1,10 +1,9 @@
 # Runner — code overview
 
 The runner (`fxtr/runner/`) executes experiment definitions. This document covers the parts every
-backend shares: the run-session protocols, the worker that runs user code, the per-attempt
-contexts and the node representation; and, at the end, the `experimental/` package,
-the multiplexed shape of execution (a worker elsewhere, fed over one
-message stream). The Postgres-backed runner has its own overview at
+backend shares: the run-session protocols, the worker that runs user code, the worker pool that
+runs step bodies in other processes, the per-attempt contexts and the node representation. The
+Postgres-backed runner has its own overview at
 `postgres/CODE_OVERVIEW.md`. For the surrounding concepts (entities and content
 addressing, arrays and queries, experiment definitions) see `fxtr/CODE_OVERVIEW.md`.
 
@@ -25,6 +24,8 @@ runner/
 ├── driver.py       RunExecutor (the seam: execute one run), drive_workflow_attempt (the primary
 │                   run, then a verification run if verification held the return), and the
 │                   in-process executor
+├── limits.py       DEFAULT_STEP_LIMIT and DEFAULT_WORKERS: the defaults of RunLimits, with no
+│                   database imports, so the command line can show them
 ├── nodes.py        Node: the content-addressed form of a DAG node, its identity, its row shape,
 │                   and its semantics: node_type, compute, expand, collect
 ├── steps.py        StepRequest (the fingerprint entity: one concrete call of a step) and the
@@ -32,40 +33,29 @@ runner/
 ├── cache_addresses.py   cache addresses read back into literal text and mapped key groups; AddressPattern
 │                   (a key whose values may be *, and the keys it selects), summarize (keys
 │                   grouped by shape), under_prefix
-├── experimental/   the multiplexed shape (see "Experimental" below), off the local launch path
-│   ├── multiplexed.py  the WorkerSession protocol (the run sessions with the attempt id as an
-│   │               argument, plus registration, the message stream, the drain), MultiplexedHost
-│   │               (the host end: an executor toward the driver, a WorkerSession toward the
-│   │               worker; credit, drain, Shutdown) and bind_run (the worker end: a run session
-│   │               over a WorkerSession and one assignment)
-│   ├── worker.py   the Worker loop for a multiplexed session, and function_specs
-│   └── remote/     a WorkerSession across a process boundary
-│       ├── wire.py     the frames (frozen dataclasses) and their codec (a dedicated cattrs
-│       │               converter over cbrrr's DAG-CBOR); WireValue (a value's bytes); the
-│       │               error envelope; WireError, ProtocolError, HostError
-│       ├── known_ids.py  HostKnownIds / WorkerKnownIds: each end's per-attempt table of the ids
-│       │               the worker may use
-│       ├── proxy.py    RemoteWorkerSession: the WorkerSession a worker runs on, over a channel
-│       └── serve.py    serve_session(channel, session): drives any WorkerSession from a channel
+├── worker_pool/    an executor that runs step bodies in worker processes (see "The worker pool")
+│   ├── pool.py     WorkerPool: the host side; its executor, the workers' lifecycle, and the
+│   │               frames each worker sends
+│   ├── process.py  the worker process's entry point; WorkerStepSession, the run session a step
+│   │               talks to there; and Watchdog, the thread that watches the loop and the host
+│   └── frames.py   the frames both sides send, their length-prefixed pickle on a socket, and
+│                   the packed payloads that a frame carries as bytes
 └── postgres/       the durable runner (see its CODE_OVERVIEW.md)
 ```
 
 ## The split: body and host
 
 The design separates the code that runs a user step or workflow **body** and owns no experiment
-state from its **host**, whatever owns that state and drives attempts: the Postgres runner or a
-remote service. The body's side talks to the host through a **run session** (`session.py`:
+state from its **host**, whatever owns that state and drives attempts: the Postgres runner.
+The body's side talks to the host through a **run session** (`session.py`:
 `WorkflowRunSession` / `StepRunSession`), the protocol scoped to one
 execution of one body, and the host's implementation is the source of truth for what work exists
 and what each attempt has done; it drives attempts, and may wait on, cancel, or replay them. The
 protocol is message passing throughout: every method is a request, emitting is synchronous and
 one-way, waiting happens only where an answer is needed, so an implementation can proxy a remote
-service and neither side is tied to the other's concurrency machinery. Whether a body runs in the
-host's own process or in a worker elsewhere is decided above the protocol, by the **executor**
-(`driver.py`): in process, the body is called directly on the host's run session; multiplexed, a
-`MultiplexedHost` (`experimental/multiplexed.py`) sends the run's assignment down a message stream
-to a `Worker` loop (`experimental/worker.py`) that calls it on a run session bound over the
-multiplexed `WorkerSession`, the same vocabulary with the attempt id as an argument.
+service and neither side is tied to the other's concurrency machinery. How a body is run is
+decided above the protocol, by the **executor** (`driver.py`): the in-process executor calls the
+body directly on the host's run session, in the host's own process.
 
 ## Vocabulary
 
@@ -79,13 +69,7 @@ multiplexed `WorkerSession`, the same vocabulary with the attempt id as an argum
   `NodeAssembler`; a `StepRun` is the one execution of a step attempt. To the body's side every
   run is just a run; the host knows which attempt and mode it is.
 - An **assignment** is what a run carries for the body's side to execute: `StepAssignment` with
-  concrete inputs as array refs, or `WorkflowAssignment` with inputs as tokenized nodes. Over the
-  multiplexed protocol it arrives as an `Assigned` message.
-- **Function specs** are what a worker on the multiplexed protocol declares it can run, once, with
-  `register`: `StepSpec` (a step name) and `WorkflowSpec` (a workflow name), from
-  `experimental/multiplexed.py` with the rest of that protocol. `register` also declares
-  `max_concurrency`, which the host honours by keeping at most that many runs sent and unfinished
-  on the worker.
+  concrete inputs as array refs, or `WorkflowAssignment` with inputs as tokenized nodes.
 - A **node** is one entry of a workflow invocation's DAG. The worker never holds one: it
   *describes* each node with one of the synchronous `emit_<kind>` methods of the protocol
   (`emit_source_array`, `emit_combine`, `emit_stack`, `emit_query`, `emit_run_step`, `emit_run_child_workflow`; the operation's parameters, with input
@@ -103,8 +87,8 @@ multiplexed `WorkerSession`, the same vocabulary with the attempt id as an argum
 - **The id contract** (stated in `session.py`): the only entity ids the body's side passes back to
   the session are ones the session handed it in the same attempt; arrays crossing as values
   (`emit_source_array`, `complete_step`, `observe`) never give it an id. An obligation of that
-  side, which the remote adapter also checks.
-- **Types on the wire are presentation-free.** A context strips presentation (loaders, TypedDict
+  side.
+- **Types that cross a session are presentation-free.** A context strips presentation (loaders, TypedDict
   and list presentation; see `entity_defns/schema.py`) off every type it emits
   (`ArrayType.strip_presentation`, and `Array.strip_presentation` for a source array), so a
   backend only ever stores presentation-free types and never holds a presented value.
@@ -115,7 +99,7 @@ Waiting happens only in `observe`, storing, and the completion methods;
 emitting is synchronous and returns nothing, so a body can describe its DAG without awaiting (the
 context already holds the token). A source array is emitted with the array itself: the host stores
 it and records the node at its next commit point. Emissions are one-way and later requests refer
-to their tokens, so a transport for a remote session must deliver one session's calls in order.
+to their tokens, so a transport that carries a session must deliver its calls in order.
 
 ## How a run ends
 
@@ -123,12 +107,9 @@ A run ends in exactly one of three ways: it **completes** (`complete_workflow` w
 node, or `complete_step` with the result array); it **fails**, reported with `fail` and a
 serializable `AttemptError` when user code or the runner raised; or the **host ends it**, by
 cancelling its execution (the driver's scope; see `driver.py` below), because the attempt was
-failed or cancelled on the host's side. On the multiplexed protocol the third case reaches the
-worker as `AttemptCancelled` on the `messages` stream and needs no report, and a fourth report
-exists, **abandon**, for a worker that stopped running a body for reasons unrelated to it, such as
-shutting down. That stream's final message is `Shutdown`; a stream ending without one is a
-disconnect, which the worker reports as an error. A worker stopping cleanly calls `drain`, after
-which the host assigns nothing more and sends `Shutdown` once nothing is outstanding.
+failed or cancelled on the host's side. The third case needs no report. A run session also has
+**abandon**, the report of a worker that stopped running a body for reasons unrelated to it, such
+as shutting down; the in-process executor never sends it.
 
 **Failure policy.** An error that originates in experiment state, rather than in user code, fails
 the attempt unconditionally. A node whose computation failed makes `observe` raise
@@ -225,10 +206,6 @@ workflow, or is returned. A result naming an entity the storage does not have
 returned. Queries themselves (the query builder, SQL, the plan nodes, compilation, DuckDB execution
 and its limits) are described in `../entity_defns/CODE_OVERVIEW.md`.
 
-The experimental remote transport does not carry `emit_query`: a workflow that collects a query
-while running on a remote worker fails with `experimental/multiplexed.py`'s
-`QueryNotSupportedError`.
-
 ## `steps.py`: what a run node asks for at one key
 
 Once a `RunStep` node is expanded, each spawn is a concrete call: this step, on these exact input
@@ -282,8 +259,8 @@ input nodes to tokens `0, 1, ...` and builds the run's `WorkflowAssignment`; the
 mints a token otherwise. It does not deduplicate (two descriptions of one operation are two tokens
 bound to one identity; the backends' "same identity is a no-op" rule handles the node), holds no
 values or types, and sorts `stack` inputs by key. Tokens are per run, so a verification run has its
-own assembler and its own numbering. Both backends assemble in the session, before dispatch, so
-attempts and records stay identity-based.
+own assembler and its own numbering. The run assembles in the session, before dispatch, so a
+backend's attempts and records stay identity-based.
 
 ## `driver.py`: the driver and the executor seam
 
@@ -292,9 +269,16 @@ of sequencing above a run. `drive_workflow_attempt(attempt, execute, run_id=, ve
 once, for every host: execute the primary run; if the attempt is still open and its phase is
 `verifying` (the return was held), execute a verification run under `verification_run_id(run_id)`.
 A run never starts runs. `execute` is a `RunExecutor`, a callable that executes one run session
-until it has ended, however that happens: in process by running the body in the current task, or
-by a multiplexed host sending the assignment to a worker elsewhere and awaiting its completion.
-Everything above the seam is shared, so the two never differ in what an execution means.
+until it has ended, however that happens. There are two executors: `in_process_executor(registry)`
+runs the body in the current task, and a worker pool's (below) sends a step run to a worker
+process. Everything above the seam is shared, so what an execution means does not depend on the
+executor. The local launch path uses the in-process executor, or a worker pool's when
+`RunLimits.workers` is more than 1.
+
+**Stopping a body is cancelling the driver.** A backend stops a body by cancelling the scope the
+driver runs in (the Postgres runner's `cancel_body`). The cancellation leaves the driver, so no
+verification run starts, and the run reports nothing. The `driver.py` module docstring states the
+rule; `test_runner_driver.py` checks it for a body stopped in either run.
 
 ## `worker.py`: running attempts
 
@@ -308,7 +292,52 @@ handle's owner and type against the signature, completes with its node), reporti
 to the session via `fail` and letting cancellation propagate. This is all the in-process executor
 does (`driver.in_process_executor(registry)`).
 
-The worker runs each assignment exactly once and verifies nothing itself; see the next section.
+The worker runs each assignment exactly once and verifies nothing itself; see "Determinism
+verification".
+
+## The worker pool: step bodies in other processes
+
+One process runs one thread of Python at a time, so a job whose steps spend CPU stops scaling at
+one core. `worker_pool.WorkerPool(size, registry)` is an async context manager whose `executor()`
+sends each step run to one of `size` worker processes and runs each workflow run in process, with
+`run_assignment`. Workflow bodies stay in the host: they are cheap coordination, and
+determinism verification runs a body twice in one place. The runner, the database, and every
+attempt's state stay in the host too; a worker only runs step bodies.
+
+`LocalProjectClient` enters a pool for its lifetime when its `RunLimits.workers` is more than 1,
+and so does `postgres.runner.run_job`; `fxtr run --workers N` and the `workers=` argument of
+`open_local_client` and `launch_cli` set it. The pool starts its workers at the first step run,
+all at once, and sends each run to the ready worker that runs the fewest. Each worker is a fresh
+interpreter (`python -m fxtr.runner.worker_pool.process FD`, over a socket pair) that imports the
+modules defining the registry's steps (`pool.setup_for`), so module-level state is per worker.
+
+In a worker, a step talks to a `WorkerStepSession`: loads, completions and failures are requests
+the host answers by calling the run's session; stores are checked, encoded and hashed in the
+worker and sent one-way, so the step has its id at once and the host stores the value in frame
+order. A store waits while the worker's `FrameSender` holds more than `frames.HIGH_WATER` bytes
+(4 MiB), so a step that stores faster than the host writes keeps a small backlog. Logs pass
+through, and previews are built in the worker and sent at most every 0.25 s;
+`is_known` is answered from a table of the ids the attempt was given, loaded or stored. A value
+from a step that a frame carries (a preview, a request's argument) is pickled apart from the frame
+(`frames.pack`), so one that the host cannot read fails that preview or request alone.
+
+`execute` returns only when the attempt has an outcome, whatever the worker does:
+
+- A cancelled `execute` sends `Cancel` and returns. Until the worker answers with `Ended`, it
+  gets no new runs: a worker in a call that does not await cannot stop a step.
+- A worker that exits fails the attempts it was running with `WorkerExitedError`, and the pool
+  starts another. The pool watches the process as well as the socket, which something else can
+  hold open. An attempt whose result the host could not record after its worker exited fails with
+  what the record raised.
+- A worker that says an attempt ended, with no outcome reported, fails it with
+  `WorkerReportError`.
+- A worker that does not start (the process cannot be started, it exits before it is ready, or it
+  cannot import the step modules) fails every step run with `WorkerSetupError`, and the pool
+  starts no more workers.
+
+A worker keeps its socket from the processes it starts, and its `Watchdog` thread does what a
+blocked event loop cannot: it warns when the loop has stood still for a minute, and ends the
+process when the host is gone. `pool.py`'s and `process.py`'s docstrings have the rules.
 
 ## Determinism verification: the host's verification run
 
@@ -339,117 +368,6 @@ job's setting comes from whoever runs it: the local project client's `submit` an
 `verify_determinism`, defaulting to the client's own setting (on unless the client was made with it
 off).
 
-## Experimental: the multiplexed shape
-
-`experimental/` holds the other implementation of the executor seam: a worker in another process,
-fed assignments over one message stream, with the host implementing that stream's worker-facing
-end. Nothing on the path a local launch takes touches it — a launch runs its bodies in its own
-process, through the in-process executor — and it is kept in running form for a persistent-worker
-executor (a worker process that outlives one job and is fed work over a connection). What keeps it
-honest is the reference suite's remote Postgres entry, which runs the whole semantics suite
-through it.
-
-`WorkerSession` (`experimental/multiplexed.py`) is the multiplexed protocol: every method of the
-run sessions but `emit_query` with the attempt id as an argument, so one worker's session carries many runs, plus
-what belongs to the worker rather than to one run — `register` (the function specs and
-`max_concurrency`), `messages()` (the host's stream of `Assigned`, `AttemptCancelled` and, last,
-`Shutdown`), and `drain`. The errors that belong to it, `AlreadyRegisteredError` and
-`HostDisconnectedError`, live there too.
-
-### The multiplexed host
-
-`MultiplexedHost` is the host end of a multiplexed `WorkerSession`, with two faces. Toward the
-driver, its `execute(run)` is a `RunExecutor`: register the run under its id, wait until a worker
-has registered and fewer runs than its concurrency are sent and unfinished, send
-`Assigned(run.assignment)`, and await the run's end, which the forwarded completion, `fail`, and
-`abandon` calls set. **Stopping a body is cancelling the driver**: the driver owns the runs it
-executes, so a backend's `cancel_body` cancels the scope the driver runs in; through this executor
-the cancelled `execute` sends `AttemptCancelled` for a run already sent (nothing for one still
-waiting), ends it, and no verification run starts. Toward the worker it implements
-`WorkerSession` by forwarding each attempt-keyed call to the run session registered under that id
-(a wrong-kind or unknown id is an `AttemptClosedError`), and owns what is not a run's business:
-`register` (once), `room` (how many runs `execute` would send at once rather than queue: the
-concurrency minus every unfinished run handed to it, for a scheduler that wants nothing waiting),
-`drain` (stop accepting; `Shutdown` once no run is outstanding and the backend's
-`ready_to_shutdown` says so, re-checked by `maybe_finish_drain`), `shutdown`, and an `on_credit`
-callback fired when a run ends. It holds no policy: what runs exist, when they are executed, and
-when they are stopped is the caller's.
-
-### The worker loop
-
-`Worker(session, registry, max_concurrency)` (`experimental/worker.py`) is the loop for a worker on
-a multiplexed `WorkerSession`: `run()` registers `function_specs(registry)` and the concurrency,
-then reads `messages`, starting each `Assigned` attempt in its task group under its own cancel
-scope, on `bind_run(session, assignment)` (the run session that binds the attempt id into every
-call), so the contexts and `run_assignment` are the same code whichever session is behind them (the
-worker runs whatever it is assigned; the host enforces the concurrency). `AttemptCancelled` cancels
-the attempt's scope silently, while any other cancellation (`Shutdown`, a broken stream, the worker
-cancelled) makes the attempt report `abandon` under a shielded, time-bounded scope before
-propagating; a broken stream additionally raises `HostDisconnectedError` from `run()`.
-
-### The remote session
-
-`experimental/remote/` carries the `WorkerSession` protocol across a process boundary without
-changing it or the backends. Everything rides one **channel**: an `anyio.abc.ObjectStream[bytes]`,
-an ordered, reliable, bidirectional stream of byte messages; in process a stapled pair of memory object
-streams, later a socket with length-prefixed framing or a websocket. What crosses are **frames**
-(`wire.py`): frozen dataclasses tagged by kind, encoded and decoded by a cattrs converter that is
-the wire's own (nothing shared with the entity layer's conversion rules: exact leaf types so a
-bool is not an int, no extra or missing fields, ids as their cid, array types as their
-wire form, bound ids as their id, frozendicts as maps, the frame set and the reply results as
-tagged unions) over `cbrrr`'s DAG-CBOR used as a plain serialization. From the worker: `Hello`
-(the protocol version) and then requests carrying a worker-chosen `request_id` (`Register`,
-`Drain`, `Observe`, `CompleteWorkflow`, `CompleteStep`, `Fail`,
-`Abandon`, `StoreRequest`, `LoadRawData`) and one-way frames never answered (the five
-`Emit<Kind>` frames, one per `emit_<kind>` method but `emit_query`, `LogMessage`, and a
-pipelined `Store`); there is no frame for a step's `preview_step`, which the proxy drops after
-checking the attempt, so a step that publishes previews runs remotely unwatched; from the host, `Reply` (with a `NoResult`, `ValueResult`, or `IdResult`) and `Refused` for the requests, and the
-`messages()` stream verbatim (`Assigned`, `AttemptCancelled`, `Shutdown`, the session's own
-dataclasses). A `Refused` carries a `Refusal`
-naming one of the protocol's exception classes, which the worker re-raises, or wrapping any other
-exception as `HostError`; `ProtocolError` is what either end raises when the other broke the
-protocol.
-
-**Entity ids on the wire.** A value (stored data, a loaded value, an array) crosses as a
-`WireValue`: its canonical DAG-CBOR bytes, references as links, so a claimed cid is verifiable
-from the bytes (`cid_of`). The worker may use only the ids its attempt was given or stored, and
-each end keeps that set per attempt (`known_ids.py`): `HostKnownIds` on the host side records the
-ids given out (a step assignment's inputs, the ids in replies) and checks every id a frame from
-the worker carries, holding a pipelined store's cid as *pending* from its store frame until the
-host's store returns, which checks await (a second store of a pending cid joins the first);
-`WorkerKnownIds` on the worker side records the same sets and answers `is_known` locally.
-
-**The proxy** (`proxy.py`, `RemoteWorkerSession`) is the `WorkerSession` a worker runs on: an
-async context manager around the worker's run that sends `Hello`, then drains an unbounded queue
-of outbound frames (so the synchronous emits, `log_message`, and pipelined stores queue and
-return) and routes inbound frames, replies to the request waiting on their id and the host's
-messages onto `messages()`. Per attempt it keeps a `WorkerKnownIds` from `Assigned` until the run
-ends; a call for an attempt it has no table for raises `AttemptClosedError` locally, and a value,
-array, or load naming an id the attempt does not know raises `UnknownReferenceError` before
-anything crosses. Its `store_raw_data` validates the value as an engine would, then either
-pipelines (the default: encode, hash the bytes, queue a one-way `Store`, return the id) or sends
-a `StoreRequest` and waits (`pipeline_stores=False`). On
-disconnect `messages()` ends, waiting requests raise `HostDisconnectedError`, and later one-way
-calls and reports are dropped.
-
-**The adapter** (`serve.py`, `serve_session(channel, session)`) drives any `WorkerSession` from
-the frames it receives until the channel ends; the caller owns the session's lifecycle. It checks
-`Hello`, then pumps `session.messages()` out (giving a step assignment's input ids; closing the
-channel if the stream ends without a `Shutdown`, since the worker must see a disconnect) and
-reads frames sequentially: checking ids first, in frame order, awaiting any pending store a frame
-refers to; then a one-way frame calls the session inline, a `Store` starts the host's store as a
-task, and a request starts a task that awaits the session and replies. Per assigned attempt it
-opens a *scope*, the attempt's `HostKnownIds` plus a task group its tasks run in, closed once the
-run has ended and those tasks have finished. Errors stay with their frame: a request that fails
-is `Refused`; a one-way frame the session refuses (or a store whose claimed cid the host does not
-reproduce) fails the attempt (`session.fail`, idempotent) and cancels the run
-(`AttemptCancelled`); a frame for an attempt with no scope is refused, or cancelled, without a
-session call; only an undecodable frame or an unknown protocol version ends the connection.
-
-The reference suite runs every example through the proxy and adapter over an in-process channel
-(`tests/reference_backends.py`'s `remote_postgres` entry), and `tests/remote_testing.py` holds
-the memory channel pair and the helper that serves a session to a worker over it.
-
 ## Tests
 
 - `tests/test_runner_session.py`, `test_runner_contexts.py`, `test_runner_assembly.py`,
@@ -460,25 +378,25 @@ the memory channel pair and the helper that serves a session to a worker over it
   `tests/test_cache_addresses.py`: parsing keys (values holding delimiters, a stray `[`, replica
   groups), matching and selecting with patterns, refused patterns, summaries, and the prefix
   test.
-- `tests/test_runner_runs.py`, `test_runner_driver.py`, `test_runner_multiplexed.py`, over
+- `tests/test_runner_runs.py`, `test_runner_driver.py`, over
   `tests/runs_testing.py`'s fake attempt (the attempt operations recorded over a `Verifier` and a
   `MemoryStorage`): the runs as sessions (token translation, dispatch by mode, the held return, a
-  verification difference failing the attempt, failure and abandonment); the driver's sequencing;
-  the host (capacity, the run's end, cancelling an `execute` sent or still waiting, cancelling
-  the driver, forwarding and refusals, drain and shutdown, and the whole path through a real
-  `Worker` loop with verification on).
-- `tests/test_runner_experimental_worker.py`: the worker loop against a mocked multiplexed
-  session (registration, running what it is assigned, host cancellation, shutdown, disconnect,
-  and the bounded abandon report).
-- `tests/test_runner_remote_wire.py`, `test_runner_remote_known_ids.py`: the value codec, every
-  frame's round trip and strict decoding, the error envelope; the known-id tables (giving and
-  checking, pending and repeated stores, the worker's local knowledge).
-- `tests/test_runner_remote.py`: proxy and adapter over a memory channel against a mocked
-  session, for what only they can show: both store modes, refusals delivered as the attempt's
-  failure, the handshake, disconnects on both sides, the per-attempt scope, a repeated store, and
-  an id carried between attempts. Ordinary traffic
-  (registration, the message stream, emits, request routing, completions, id checking) is
-  covered end to end by the reference suite's `remote_postgres` entry.
+  verification difference failing the attempt, failure and abandonment); the driver's sequencing,
+  a real body through the in-process executor with verification on, and a body stopped by
+  cancelling the driver.
+- `tests/test_runner_worker_pool.py`, over the steps of `tests/worker_pool_steps.py` (a module a
+  worker can import): jobs through a client with two workers, showing that steps run in the
+  workers and workflows in the host; stores, loads and entity results; logs, previews and errors
+  reaching the host; a step that stores more than the high-water mark; a worker that exits and
+  its replacement; a worker that cannot import the steps; a hard cancel; and the frame codec and
+  the sender's flow control.
+- `tests/test_runner_worker_pool_failures.py`, over the probes of `tests/worker_pool_steps.py`: a
+  pool with real workers and a session that records its outcome, with no database. A worker that
+  is killed while it starts, whose import never ends, or that cannot be started; a worker that
+  dies while a child holds its socket, and what its children get of the socket; a preview, a
+  request, and a frame that the host cannot read, and a class of a launcher script; a result that
+  is not recorded after the worker died, and an attempt ended with no outcome; a cancelled step
+  that its worker has not stopped; and the watchdog, with a worker whose host is killed.
 - `tests/test_workflow_queries.py`: a workflow's query nodes, run as Postgres jobs: one node per
   collected chain, SQL over handles, a query feeding a step, and determinism verification.
 - `tests/test_semantics_reference.py`: the reference examples of a correct execution (scalars,
@@ -488,7 +406,7 @@ the memory channel pair and the helper that serves a session to a worker over it
   storage to load references through, the workflow invocations (workflow, prefix, parent, node
   types), the steps by cache key (step, request count, input refs, result type), attempt counts,
   and the observe count. Each entry is an async context manager yielding an `Executor` (the
-  Postgres entries run each job on a throwaway schema, kept open until the test ends, either through
-  the local client or a multiplexed worker over the wire, and read `status` and `describe`), so a
+  Postgres entry runs each job on a throwaway schema, kept open until the test ends, through
+  the local client, and reads `status` and `describe`), so a
   new backend is checked against the whole module by adding one entry. The reference covers successful executions
   only: how failures surface is each backend's own business, tested in its own module.

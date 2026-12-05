@@ -33,7 +33,7 @@ from behaviors.types import (
     StopStopSequence,
     StopToolUse,
     StreamEvent,
-    StreamReasoningDelta,
+    StreamReasoningTextDelta,
     StreamRestart,
     StreamTextDelta,
     StreamToolUseInputDelta,
@@ -50,7 +50,12 @@ from behaviors.types import (
     Usage,
     UserMessage,
 )
-from behaviors.types.streaming import StreamReasoningStart, StreamReasoningState
+from behaviors.types.content import upcast_content_reasoning_v2
+from behaviors.types.streaming import (
+    StreamReasoningStart,
+    StreamReasoningState,
+    StreamReasoningSummaryDelta,
+)
 from fxtr.entity_defns.dataclass_bases import ConversionError
 from fxtr.entity_defns.dataclass_entity import DataclassEntity
 from fxtr.entity_defns.dynamic_data import DynamicData
@@ -59,22 +64,23 @@ from fxtr.storage.memory_storage import MemoryStorage
 
 def test_content_blocks_construct() -> None:
     text = ContentText(text="hello")
-    reasoning = ContentReasoning(text="thinking...", form="full")
+    reasoning = ContentReasoning(reasoning="thinking...", summary=None)
     summarized = ContentReasoning(
-        text="summary",
-        form="summary",
+        reasoning=None,
+        summary="summary",
         reasoning_state=DynamicData.from_tagged(AnthropicSignature("sig")),
     )
     # OpenAI reasoning item with encrypted_content but no summary text
     empty_summary = ContentReasoning(
-        text="",
-        form="summary",
+        reasoning=None,
+        summary=None,
         reasoning_state=DynamicData.from_tagged(OpenAIResponsesReasoning(None, "enc")),
     )
-    unsigned = ContentReasoning(text="summary", form="summary")
+    unsigned = ContentReasoning(reasoning=None, summary="summary")
     redacted = ContentReasoning(
-        text="",
-        form="redacted",
+        reasoning=None,
+        summary=None,
+        redacted=True,
         reasoning_state=DynamicData.from_tagged(AnthropicRedactedThinking("0xdeadbeef")),
     )
     tool_use = ContentToolUse(
@@ -82,14 +88,65 @@ def test_content_blocks_construct() -> None:
     )
 
     assert text.text == "hello"
-    assert reasoning.text == "thinking..."
+    assert reasoning.reasoning == "thinking..."
     assert summarized.reasoning_state is not None
     assert summarized.reasoning_state.as_type(AnthropicSignature).signature == "sig"
-    assert empty_summary.text == ""
+    assert empty_summary.summary is None
     assert unsigned.reasoning_state is None
     assert redacted.reasoning_state is not None
     assert redacted.reasoning_state.as_type(AnthropicRedactedThinking).data == "0xdeadbeef"
     assert tool_use.input == {"query": "cats", "limit": 5}
+
+
+@pytest.mark.parametrize(
+    ("form", "text", "reasoning", "summary", "redacted"),
+    [
+        ("full", "x", "x", None, False),
+        ("full", "", None, None, False),
+        ("summary", "x", None, "x", False),
+        ("summary", "", None, None, False),
+        ("redacted", "", None, None, True),
+    ],
+)
+def test_a_stored_v2_reasoning_block_converts_to_the_current_fields(
+    form: str, text: str, reasoning: str | None, summary: str | None, redacted: bool
+) -> None:
+    stored = {"text": text, "form": form, "reasoning_state": None, "type": "reasoning"}
+
+    converted = upcast_content_reasoning_v2(stored)
+
+    assert converted == {
+        "reasoning": reasoning,
+        "summary": summary,
+        "redacted": redacted,
+        "reasoning_state": None,
+        "type": "reasoning",
+    }
+    assert upcast_content_reasoning_v2(converted) == converted
+
+
+def test_a_stored_v2_redacted_block_with_text_does_not_convert() -> None:
+    with pytest.raises(ValueError, match="redacted"):
+        upcast_content_reasoning_v2({"text": "x", "form": "redacted"})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"text": "r", "summary": "s", "type": "reasoning"},
+        {"text": "old", "form": "full", "reasoning": "new", "type": "reasoning"},
+        {"form": "summary", "redacted": False, "type": "reasoning"},
+    ],
+)
+def test_a_stored_block_with_v2_and_current_fields_does_not_convert(
+    stored: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="also"):
+        upcast_content_reasoning_v2(stored)
+
+
+def test_a_stored_v2_text_that_is_not_a_string_is_kept_for_the_type_check() -> None:
+    assert upcast_content_reasoning_v2({"text": 0, "form": "summary"})["summary"] == 0
 
 
 def test_content_blocks_are_frozen() -> None:
@@ -104,7 +161,7 @@ def test_messages_construct() -> None:
     tool_use = ContentToolUse(id="tu_1", name="search", input={"query": "cats"}, parse_error=None)
     assistant = AssistantMessage(
         content=(
-            ContentReasoning(text="the user greeted me", form="full"),
+            ContentReasoning(reasoning="the user greeted me", summary=None),
             ContentText(text="hello!"),
             tool_use,
         ),
@@ -119,9 +176,9 @@ def test_messages_construct() -> None:
 def test_content_union_narrows() -> None:
     blocks: tuple[Content, ...] = (
         ContentText(text="a"),
-        ContentReasoning(text="b", form="full"),
-        ContentReasoning(text="c", form="summary"),
-        ContentReasoning(text="", form="redacted"),
+        ContentReasoning(reasoning="b", summary=None),
+        ContentReasoning(reasoning=None, summary="c"),
+        ContentReasoning(reasoning=None, summary=None, redacted=True),
         ContentToolUse(id="tu_1", name="f", input={}, parse_error=None),
     )
     texts = [block.text for block in blocks if isinstance(block, ContentText)]
@@ -175,15 +232,16 @@ def _messages() -> tuple[ChatMessage, ...]:
         UserMessage(content=(ContentText(text="search"),)),
         AssistantMessage(
             content=(
-                ContentReasoning(text="think", form="full"),
+                ContentReasoning(reasoning="think", summary=None),
                 ContentReasoning(
-                    text="summary",
-                    form="summary",
+                    reasoning=None,
+                    summary="summary",
                     reasoning_state=DynamicData.from_tagged(AnthropicSignature("signature")),
                 ),
                 ContentReasoning(
-                    text="",
-                    form="redacted",
+                    reasoning=None,
+                    summary=None,
+                    redacted=True,
                     reasoning_state=DynamicData.from_tagged(AnthropicRedactedThinking("encrypted")),
                 ),
                 CacheableContentText(text="answer", cache_control=CacheControl(ttl="1h")),
@@ -248,9 +306,9 @@ async def test_exchange_request_and_stream_events_roundtrip(choice: ToolChoice |
         ),
         events=(
             StreamTextDelta("hello"),
-            StreamReasoningDelta("think"),
-            StreamReasoningStart("summary"),
-            StreamReasoningDelta("summary"),
+            StreamReasoningTextDelta("think"),
+            StreamReasoningStart(),
+            StreamReasoningSummaryDelta("summary"),
             StreamReasoningState(DynamicData.from_tagged(AnthropicSignature("sig"))),
             StreamToolUseStart(index=0, id="call-1", name="search"),
             StreamToolUseInputDelta(index=0, partial_json='{"query":'),

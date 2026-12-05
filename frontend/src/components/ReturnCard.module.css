@@ -37,8 +37,8 @@
 .head:not(:last-child) { border-bottom: 1px solid var(--select-line-soft); border-radius: 7px 7px 0 0; }
 .head:not(:last-child) .panel-button { border-radius: 0 7px 0 0; }
 .table { border-radius: 0 0 7px 7px; background: var(--bg); }
-.card:has([data-values-open]) { border-bottom-left-radius: 0; }
-.card:has([data-values-open]) .table { border-bottom-left-radius: 0; }
-.card:has([data-values-open="full"]) { border-bottom-right-radius: 0; }
-.card:has([data-values-open="full"]) .table { border-bottom-right-radius: 0; }
+.card:has([data-values-open~="left"]) { border-bottom-left-radius: 0; }
+.card:has([data-values-open~="left"]) .table { border-bottom-left-radius: 0; }
+.card:has([data-values-open~="right"]) { border-bottom-right-radius: 0; }
+.card:has([data-values-open~="right"]) .table { border-bottom-right-radius: 0; }
 .pending { font-size: var(--text-sm); color: var(--fg-dim); }

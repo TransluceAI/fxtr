@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import { App } from '../src/App'
 import { connectViewerEvents, type EventSocket } from '../src/api/events'
 import { liveStatus, overviewEntry, startPolling, stopPolling } from '../src/api/live'
+import { setAutoAdvance } from '../src/lib/autoAdvance'
 import type { JobSummary } from '../src/types'
 import { inProgress, overviewOf } from './fixtures'
 
@@ -48,10 +49,16 @@ async function render() {
 }
 
 beforeEach(async () => {
-  vi.useFakeTimers()
+  // Animation frames too: sonner closes a toast dismissed by id on the next frames.
+  vi.useFakeTimers({
+    toFake: [
+      'setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'Date',
+      'requestAnimationFrame', 'cancelAnimationFrame',
+    ],
+  })
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.history.replaceState(null, '', '/')
-  sessionStorage.clear()
+  setAutoAdvance(true)
   jobState = 'running'
   invocation = inProgress()
   // Every job is found, named for its id; job-a is the newest.
@@ -87,14 +94,14 @@ afterEach(async () => {
   await act(async () => root.unmount())
   disconnect()
   host.remove()
-  sessionStorage.clear()
+  setAutoAdvance(true)
   window.history.replaceState(null, '', '/')
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
 
-async function launch(jobId: string, resumed = false) {
-  const event = { type: 'job', jobId, workflowName: `wf-${jobId}`, resumed }
+async function launch(jobId: string, resumed = false, fragment?: string) {
+  const event = { type: 'job', jobId, workflowName: `wf-${jobId}`, resumed, ...(fragment === undefined ? {} : { fragment }) }
   await act(async () => socket.onmessage?.(new MessageEvent('message', { data: JSON.stringify(event) })))
   await settle()
 }
@@ -114,7 +121,7 @@ async function click(label: string) {
   await settle()
 }
 
-it('a page that follows launches switches to each one, says why, and can go back', async () => {
+it('switches to each launch while nothing would be lost, says why, and can go back', async () => {
   expect(window.location.hash).toBe('#job=job-a')
   // Each switch of job is an entry of the tab's history.
   const entries = window.history.length
@@ -129,31 +136,45 @@ it('a page that follows launches switches to each one, says why, and can go back
   expect(window.history.length).toBe(entries + 2)
   expect(toasts()).toEqual([])
 
-  // Going back is a pick: the page stays on its job, and offers the next launch instead.
+  // Going back leaves the page on a job's root workflow with nothing open: the next launch
+  // switches it too.
   await launch('job-c')
-  expect(window.location.hash).toBe('#job=job-a')
-  expect(toasts()).toEqual(['a new job was launchedwf-job-c · this tab stays on the job you pickedshow'])
-  await click('show')
   expect(window.location.hash).toBe('#job=job-c')
-
-  // Showing it follows launches again.
-  await launch('job-d')
-  expect(window.location.hash).toBe('#job=job-d')
 })
 
-it('a page where someone picked a job keeps it, across a reload', async () => {
-  // Changing the address's #job= picks that job.
-  window.history.replaceState(null, '', '/#job=job-x')
-  await act(async () => window.dispatchEvent(new HashChangeEvent('hashchange')))
-  await settle()
-  await launch('job-y', true)
-  expect(window.location.hash).toBe('#job=job-x')
-  expect(toasts()).toEqual(['a job was resumedwf-job-y · this tab stays on the job you pickedshow'])
+it('with auto-advance off, stays on its job and offers each launch until the offer is closed', async () => {
+  setAutoAdvance(false)
+  await launch('job-b', true)
+  expect(window.location.hash).toBe('#job=job-a')
+  const offer = 'a job was resumedwf-job-b · this tab stays on the job you pickedshow'
+  expect(toasts()).toEqual([offer])
+  // The offer does not time out, though the page is in view.
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  expect(toasts()).toEqual([offer])
 
-  await act(async () => root.unmount())
-  await render()
-  await launch('job-z')
+  await click('show')
+  expect(window.location.hash).toBe('#job=job-b')
+  expect(toasts()).toEqual([])
+})
+
+it('closes an offer once the page shows its job another way', async () => {
+  setAutoAdvance(false)
+  await launch('job-b')
+  expect(toasts()).toHaveLength(1)
+  window.history.pushState(null, '', '/#job=job-b')
+  await act(async () => window.dispatchEvent(new PopStateEvent('popstate')))
+  await settle()
+  expect(window.location.hash).toBe('#job=job-b')
+  expect(toasts()).toEqual([])
+})
+
+it('keeps following launches after back, forward, or a link to another job', async () => {
+  window.history.pushState(null, '', '/#job=job-x')
+  await act(async () => window.dispatchEvent(new PopStateEvent('popstate')))
+  await settle()
   expect(window.location.hash).toBe('#job=job-x')
+  await launch('job-y')
+  expect(window.location.hash).toBe('#job=job-y')
 })
 
 it('launches in quick succession update one toast, which goes back to the job before them', async () => {
@@ -173,9 +194,9 @@ it('a launch of the job on screen does not navigate or raise a toast', async () 
   expect(toasts()).toEqual([])
 })
 
-it('refreshes a picked job that resumes and finishes before the next summary poll', async () => {
-  // Picking the current job keeps this tab in place for other jobs' announcements.
-  await act(async () => window.dispatchEvent(new HashChangeEvent('hashchange')))
+it('refreshes a job on screen that resumes and finishes before the next summary poll', async () => {
+  // With auto-advance off, this tab stays on job-a while other jobs are announced.
+  setAutoAdvance(false)
   jobState = 'stopped'
   invocation = inProgress({ state: 'interrupted', spawns: [], attempts: [] })
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
@@ -205,4 +226,44 @@ it('refreshes a picked job that resumes and finishes before the next summary pol
     await act(async () => stopPolling('job-a'))
     entry.watchers--
   }
+})
+
+it('starts a new return destination after manual navigation away from an offer', async () => {
+  setAutoAdvance(false)
+  await launch('job-b')
+  window.history.pushState(null, '', '/#job=job-c')
+  await act(async () => window.dispatchEvent(new PopStateEvent('popstate')))
+  await settle()
+  expect(toasts()).toEqual([])
+  setAutoAdvance(true)
+  await launch('job-d')
+  await click('go back')
+  expect(window.location.hash).toBe('#job=job-c')
+})
+
+it('starts a new return destination after manual navigation away from an automatic switch', async () => {
+  await launch('job-b')
+  window.history.pushState(null, '', '/#job=job-c')
+  await act(async () => window.dispatchEvent(new PopStateEvent('popstate')))
+  await settle()
+  await launch('job-d')
+  await click('go back')
+  expect(window.location.hash).toBe('#job=job-c')
+})
+
+it('opens an explicit coding-agent request with auto-advance off and offers the way back', async () => {
+  setAutoAdvance(false)
+  await launch('job-y', false, 'job=job-y&p=(/judge,prompt=3)')
+  expect(window.location.hash).toBe('#job=job-y')
+  expect(toasts()).toEqual(['showing what your coding agent openedthis tab switched to wf-job-ygo back'])
+  await click('go back')
+  expect(window.location.hash).toBe('#job=job-a')
+})
+
+it('protects an explicit same-job request while the job view is still loading', async () => {
+  await launch('job-a', false, 'job=job-a&p=(/judge)')
+  expect(toasts()).toEqual([])
+  await launch('job-b')
+  expect(window.location.hash).toBe('#job=job-a')
+  expect(toasts()).toEqual(['a new job was launchedwf-job-b · this tab stays on the job you pickedshow'])
 })

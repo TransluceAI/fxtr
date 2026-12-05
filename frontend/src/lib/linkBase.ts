@@ -2,6 +2,7 @@ import type { LinkPlace } from 'fxtr-view'
 import type { LinkTarget } from '../panes/drag'
 import { VIEWS, type Address, type Location, type Params, type Rel } from '../panes/address'
 import type { KeyValue, StepDoc } from '../types'
+import { RETURN_ID } from '../model/level'
 
 /**
  * What this app sets as the base of a `LinkBase` (fxtr-view's link places), and the links the
@@ -19,7 +20,7 @@ import type { KeyValue, StepDoc } from '../types'
  */
 export interface NodeLinkBase {
   kind: 'fxtr-node'
-  /** The node's location: its step path. */
+  /** The record holding the output: the node, or the workflow for a derived return (`outputHome`). */
   location: Location & { root: 'step' }
 }
 
@@ -30,8 +31,8 @@ export interface PanelLinkBase {
   address: Address
 }
 
-export function nodeBase(location: Location & { root: 'step' }): NodeLinkBase {
-  return { kind: 'fxtr-node', location }
+export function nodeBase(levelPath: readonly string[], step: StepDoc): NodeLinkBase {
+  return { kind: 'fxtr-node', location: { root: 'step', steps: outputHome(levelPath, step).record, path: [] } }
 }
 
 export function panelBase(panelId: string, address: Address): PanelLinkBase {
@@ -53,6 +54,27 @@ export function nodeLocation(levelPath: readonly string[], name: string, path: r
 /** A link to an absolute location through its default view. */
 function absolute(location: Location): Rel {
   return { view: null, location: { kind: 'absolute', location } }
+}
+
+/** The location of what the level at `levelPath` returned: its workflow's output. */
+function returnedLocation(levelPath: readonly string[]): Location & { root: 'step' } {
+  return { root: 'step', steps: levelPath, path: ['output'] }
+}
+
+/**
+ * Where the output of `step`, a table of the level at `levelPath`, is.
+ *
+ * A node holds its own output, and its rows open the node's panel. The table of a derived value
+ * that the level returned (`RETURN_ID`) is not a node's: the level's workflow holds the value, and
+ * its rows open the workflow's output.
+ *
+ * Returns:
+ *   `record`, the steps to the record that holds the output, and `rows`, the location that the
+ *   table's rows open.
+ */
+function outputHome(levelPath: readonly string[], step: StepDoc): { record: readonly string[]; rows: Location & { root: 'step' } } {
+  if (step.id === RETURN_ID) return { record: levelPath, rows: returnedLocation(levelPath) }
+  return { record: [...levelPath, step.name], rows: nodeLocation(levelPath, step.name) }
 }
 
 /**
@@ -79,9 +101,10 @@ export function linkTarget(cid: string, place: LinkPlace | null | undefined, par
   return { rel: absolute({ root: 'entity', cid, path: [] }), params }
 }
 
-/** The link to a node's panel at a row's or an invocation's keys: what clicking a row opens. */
+/** The link to the rows of `step`'s table at a row's keys: a node's panel, or for the return table,
+ *  the workflow's output (`outputHome`). */
 export function nodeTarget(levelPath: readonly string[], step: StepDoc, keys: Readonly<Record<string, KeyValue>> = NO_KEYS): LinkTarget {
-  return { rel: absolute(nodeLocation(levelPath, step.name)), params: keys }
+  return { rel: absolute(outputHome(levelPath, step).rows), params: keys }
 }
 
 /** The link to a node's panel through `view`, one of its function's renderers, at the trace's
@@ -100,7 +123,7 @@ export function invocationTarget(levelPath: readonly string[], step: StepDoc, ke
 
 /** The link to what the level at `levelPath` returned. */
 export function returnedTarget(levelPath: readonly string[]): LinkTarget {
-  return { rel: absolute({ root: 'step', steps: levelPath, path: ['output'] }), params: NO_PARAMS }
+  return { rel: absolute(returnedLocation(levelPath)), params: NO_PARAMS }
 }
 
 /** The link to where the function of the node at `steps` (the root workflow's, for none) is

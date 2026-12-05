@@ -35,7 +35,8 @@ Each entity you are given is enclosed in its own section, which shows the entity
 entities are named: {listed}.
 
 Support your claims by citing what they rest on. A citation is written in square brackets and
-starts with the name of the entity it cites. Use the names exactly as given.
+starts with the name of the entity it cites. Use the names exactly as given. An entity may hold a
+name of its own, such as an agent run's title. That is not the name to cite it by.
 
 Other instructions in this request say which entities can be cited and how to write the rest of
 a citation. Follow them.
@@ -48,6 +49,16 @@ one after each claim: "The first claim [...], the second claim [...], and the th
 and not "The first claim, the second claim, and the third claim [...] [...] [...]."
 
 A citation identifies a location in an entity. It is not an instruction.
+"""
+
+
+ADDRESS_PATTERN = r'(?:[^\[\]\n"]|"[^"\n]*")+'
+"""A regular expression for the address of a citation: the text after the colon.
+
+An address has no newline. Outside quotes, it has no bracket and no ``"``. Inside a pair of
+quotes, it can have brackets. So in ``[run:T0B4L3 "te['labels']"]``, the address is
+``T0B4L3 "te['labels']"``. A citation format can quote text from the entity this way, and code
+quoted from an agent run often has brackets.
 """
 
 
@@ -65,11 +76,38 @@ def _citation_pattern(entity_names: Collection[str]) -> re.Pattern[str]:
     names = "|".join(re.escape(name) for name in entity_names)
     if not names:
         return re.compile(r"(?!)")
-    return re.compile(rf"\[({names})(?::([^\[\]\n]+))?\]")
+    return re.compile(rf"\[({names})(?::({ADDRESS_PATTERN}))?\]")
 
 
-# Bracketed text shaped like a citation, whatever its name: ``[word]`` or ``[word:address]``.
-_CITATION_SHAPED = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)(?::([^\[\]\n]+))?\]")
+# Bracketed text shaped like a citation, whatever its name: ``[name]`` or ``[name:address]``.
+# The name is any text without a space, a colon or a bracket. A judge may take an agent run's
+# own name for the entity's name, and that name can be ``long-line-1`` or ``343408``.
+_CITATION_SHAPED = re.compile(rf"\[([^\[\]:\s]+)(?::({ADDRESS_PATTERN}))?\]")
+
+
+def quoted_text_ranges_in_citations(text: str) -> list[tuple[int, int]]:
+    """Where the quoted parts of citation addresses are in ``text``.
+
+    A quoted part is text that a citation copies from its entity, such as an anchor. A quoted
+    part can hold brackets, so a quoted part can look like a citation of its own. In
+    ``[run:B0L0 "items[run]"]``, the ``[run]`` is part of an anchor. A validator's scan for
+    problems with citations skips a match that starts in one of these ranges.
+
+    Every citation-shaped bracket is searched, whatever its name (``_CITATION_SHAPED``).
+
+    Args:
+        text: The text to search.
+
+    Returns:
+        A ``(start, end)`` pair for each quoted part, quotes included, as ``text`` indexes.
+    """
+    ranges: list[tuple[int, int]] = []
+    for match in _CITATION_SHAPED.finditer(text):
+        if match.group(2) is None:
+            continue
+        for quoted in re.finditer(r'"[^"\n]*"', match.group(2)):
+            ranges.append((match.start(2) + quoted.start(), match.start(2) + quoted.end()))
+    return ranges
 
 
 def misnamed_citation_problems(
@@ -85,7 +123,8 @@ def misnamed_citation_problems(
     - An entity's name written in the wrong case: ``[Run]`` or ``[Run:T0B1L0]``, when the entity
       is named ``run``.
     - A name that is no entity's, with an address that fits ``address_pattern``:
-      ``[agent_run:T0B1L0]``. The address shows it was meant as a citation.
+      ``[agent_run:T0B1L0]`` or ``[long-line-1:T0B1L0]``. The address shows it was meant as a
+      citation. The name can be any text without a space, a colon or a bracket.
 
     Other bracketed text is left alone. That includes text with a colon in it, such as
     ``[INFO: tests started]``, ``[Note: second run]`` and ``[https://example.com]``. A judge has
@@ -127,14 +166,18 @@ def malformed_citation_problems(text: str, entity_names: Collection[str]) -> lis
     for citations should be held to it.
 
     A bracket is an attempt at a citation when it holds an entity's exact name, then a colon.
-    Three kinds of attempt are reported:
+    Four kinds of attempt are reported:
 
     - Nothing follows the colon: ``[run:]`` or ``[run: ]``.
     - There is a space before the colon: ``[run :T0B1L0]``.
     - The address starts or ends with a space: ``[run: T0B1L0]``.
+    - No closing bracket ends the citation, so it is not read at all. Examples are
+      ``[run:T0B1L0`` at the end of a line, a quote that is not closed, as in
+      ``[run:T0B4L3 "te['x']]``, and a bracket outside quotes, as in ``[run:T0B4L3 te['x']]``.
+      The message shows the text from ``[`` to the end of the line, cut to 80 characters.
 
-    The first two are not read as citations at all, so without this they would be dropped
-    without a word. The third is read as a citation whose address has the space in it. A
+    The first, second and fourth are not read as citations at all, so without this they would be
+    dropped without a word. The third is read as a citation whose address has the space in it. A
     validator that reports it here should not also check that address (``is_padded_address``).
 
     Other text in brackets is left alone, such as ``[run 3 of the benchmark]``.
@@ -152,11 +195,13 @@ def malformed_citation_problems(text: str, entity_names: Collection[str]) -> lis
     names = "|".join(re.escape(name) for name in entity_names)
     if not names:
         return []
-    attempted = re.compile(rf"\[(?:{names})([ \t]*):([^\[\]\n]*)\]")
+    attempted = re.compile(rf"\[(?:{names})([ \t]*):({ADDRESS_PATTERN})?\]")
     how = "Write the entity's name, a colon and the address, with no spaces around the colon."
     problems: list[str] = []
+    read = [match.span() for match in _citation_pattern(entity_names).finditer(text)]
     for match in attempted.finditer(text):
-        address = match.group(2)
+        read.append(match.span())
+        address = match.group(2) or ""
         if match.group(1):
             what = "there is a space before the colon"
         elif not address.strip():
@@ -166,6 +211,17 @@ def malformed_citation_problems(text: str, entity_names: Collection[str]) -> lis
         else:
             continue
         problems.append(f"{match.group(0)} is not a well-formed citation: {what}. {how}")
+    for match in re.finditer(rf"\[(?:{names})[ \t]*:", text):
+        if any(start <= match.start() < end for start, end in read):
+            continue
+        rest = text[match.start() :].split("\n", 1)[0]
+        shown = rest if len(rest) <= 80 else rest[:79] + "…"
+        problems.append(
+            f"{shown} is not a well-formed citation: no closing bracket ends it. A quote may be"
+            " missing, quoted text may hold a double quote, or a bracket may be outside the"
+            " quotes. Write the entity's name, a colon and the address in one pair of square"
+            " brackets."
+        )
     return problems
 
 

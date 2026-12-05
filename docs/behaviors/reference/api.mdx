@@ -28,13 +28,12 @@ fxtr steps.
 | A custom or adaptive conversation | `context_policy_from_generator`, or a subclass of `GeneratorContextPolicy`; for checkpoints, implement the `ContextPolicy` and session protocols directly. |
 | Plain transcripts for viewers or readers | `ChatRolloutTranscriptProjection`, from `behaviors.rollouts.chat`, with `Transcript`, `TranscriptGroup`, and `AgentRun`. |
 | A model's assessment of evidence against a rubric | `judge(model_api, context_template=..., entities=..., ...)`, from `behaviors.judging.judge`; returns a `Judgment`. See [Judging](#judging). |
-| Docent readings | `DocentReadingStep` and the conversions in `behaviors.implementations.docent`, with `behaviors[docent]`. |
+| Records in Docent's data models | `to_docent_transcript`, `to_docent_agent_run`, and `to_docent_message`, from `behaviors.implementations.docent`, with `behaviors[docent]`. See [Converting to Docent](/behaviors/guides/conversation-records#converting-to-docent). |
 
 The guides cover the layers above the request:
 [policies and tools](/behaviors/guides/policies-and-tools),
-[rollout outcomes and retries](/behaviors/guides/rollout-outcomes),
-[conversation records and checkpoints](/behaviors/guides/conversation-records), and
-[Docent readings](/behaviors/guides/docent-readings). Users simulated by a base model, and
+[rollout outcomes and retries](/behaviors/guides/rollout-outcomes), and
+[conversation records and checkpoints](/behaviors/guides/conversation-records). Users simulated by a base model, and
 steered by a pilot model, are in
 [Simulated users](/behaviors/guides/policies-and-tools#simulated-users). The general judge is
 described under [Judging](#judging), and the
@@ -49,7 +48,8 @@ described under [Judging](#judging), and the
   `generate_with_retries`, `DEFAULT_FAILURE_CATEGORIES_TO_RETRY`, and `SamplingOverrides`.
   `behaviors.implementations.models.providers` holds `SingleModelProvider` and `ModelOverrides`.
 - `behaviors.implementations.context_policies` exports `ScriptedUserSimulator`,
-  `SimulatedUserText`, the tool policies, and the policy combinators. The model-driven user
+  `SimulatedUserText`, the tool policies, the policy combinators, and `tool_uses_in` (the tool
+  calls in a model turn, in order). The model-driven user
   simulators are in modules of their own there: `base_model_user_simulator`, with the profile
   types in `base_model_prompt`, and `pilot_steered_user_simulator`, with `PilotSteering`.
 - `behaviors.implementations.dialects` exports the dialect codecs, which need no provider SDK.
@@ -154,7 +154,20 @@ service expects for the output limit.
 reasoning state OpenRouter returns for models that sign or encrypt their reasoning, which it
 sends back on later turns. It takes `extra_body`, where OpenRouter's routing options go (such as
 `provider`), `forward_cache_control`, and `max_tokens_param`. `GeminiGenerateContentAPI` takes
-no options beyond its credentials.
+no options beyond its credentials and `stream_in_generate`.
+
+Every adapter takes `stream_in_generate`, which sets whether `generate` receives the response as
+a stream. It is `True` by default. With `False`, `generate` sends one plain request and receives
+the whole response at once. A streamed call uses several times as much CPU, because each token
+arrives in its own network read, so `False` lets one process make more short calls each second,
+as in a large judge job. But a plain request waits for the whole response under the client's
+read timeout, 10 minutes by default, so a call that generates for longer than that fails. Use
+`False` only for calls that you know are short. `generate_with_events` always streams. Each
+adapter's provider takes the same option and gives it to each API it builds. The adapter sets
+the request's `stream` field itself, so a `stream` in `SamplingParams.extra` or `extra_body` is
+an error. With `False`, `OpenAIResponsesAPI` also refuses a background request
+(`"background": true`): a background response finishes after the request returns, and only a
+stream waits for it.
 
 ## Model providers
 
@@ -211,10 +224,14 @@ A `ModelRequest` has `context` (the messages), `tools`, `tool_choice`, `parallel
 `ModelCallFailure`; check which before reading the response's fields. In `usage`, the counts of
 cached and reasoning tokens are `None` when the provider doesn't report them.
 
-Reasoning in a response is a `ContentReasoning` block. Its `form` says what its `text` is: the
-model's own reasoning (`"full"`), a summary the provider wrote of it (`"summary"`), or reasoning the
-provider withheld (`"redacted"`, with empty text). Its `reasoning_state` is what the provider asks
-to be sent back on the next request of the conversation. Keep the block as it is in the context of
+Reasoning in a response is a `ContentReasoning` block. A block has up to two texts, each in a
+field of its own. `reasoning` is the model's own reasoning. `summary` is a summary of the reasoning
+that the provider wrote. Either is `None` when the provider did not send it, and a block can have
+both. `redacted` is `True` when the provider withheld the reasoning for safety, and the block then
+has neither text. A block with neither text is not redacted unless `redacted` is `True`: a provider
+also sends a block with only state when it shows no summary. Its `reasoning_state` is what the
+provider asks to be sent back on the next request of the conversation. Keep the block as it is in
+the context of
 later requests: an adapter sends a provider back only the state that provider issued for that
 model, and leaves out reasoning it can't use, listing it in `adaptation_losses`.
 
@@ -350,6 +367,7 @@ async def judge_run(
             ),
             sampling=sampling.params,
             custom_formats=[AGENT_RUN_LINE_CITATION_FORMAT],
+            preview=context.preview,
         )
     finally:
         await api.aclose()
@@ -399,6 +417,27 @@ The arguments:
     entity class to text. For the citation format, it says what the line labels are and how to
     cite them. `judge` puts the text for each class among `entities` where the template has
     `{citation_instructions}`.
+  - `viewer_params` (optional): a function that takes a citation's `address_in_entity` and
+    returns the params that open the cited entity's panel in the viewer at that place, or `None`
+    for an address it cannot place. A coding agent's links use it
+    ([Asking an agent about a job](/fxtr/guides/asking-an-agent-about-a-job)). The line citation
+    format's opens a transcript at the cited lines. Without it, a link opens the whole entity.
+  - `address_problem` (optional): a function that takes the cited entity and a citation's
+    `address_in_entity`, and returns what is wrong with the address in that entity, or `None`
+    if nothing is. A coding agent's link is made only for an address with no problem, and the
+    agent gets the problem's text to fix it. Give it the check that your validator makes of one
+    address, so that judges and agents get the same check. The line citation format's checks
+    that the lines exist and that the anchors are in them. Without it, links are made unchecked.
+    Your validator usually has this function already: `check_citation_addresses(entities, value,
+    address_problem)` builds a validator from it.
+
+  For a coding agent's links to use your format, fxtr has to find it. Define the format at the top
+  level of a module that `[tool.fxtr] modules` lists, such as the module of the judge step that
+  uses it, and fxtr finds it there. A library's format goes in its package's entry points, in the
+  group `fxtr.citation_formats`, under the format's `name`. fxtr chooses a citation's format by
+  the cited entity's class, from the classes in `entity_to_prompt_text`: the line citation format
+  `citations` for a transcript or an agent run, and your format for the classes it cites. Two
+  formats with one name are an error.
 
   A format that only checks the value leaves both mappings empty. It is an error for the schema
   to name a format that is not listed here, to list a format the schema never names, or to list
@@ -407,6 +446,19 @@ The arguments:
   written once.
 - **`sampling`** is the sampling parameters for each call, and **`callback`**, if given,
   receives the events of each call when the model API can stream.
+- **`preview`**, if given, receives the judgment so far, so you can watch it in the viewer while
+  its step runs. In a step, pass `preview=context.preview`. It receives a function that builds a
+  partial `Judgment` (see [Partial values](/fxtr/concepts/entities-and-custom-types#partial-values)),
+  so the value is built only when the viewer's copy is saved. In it, `entity_ids` is set, and
+  `output` and `citations` are `None`. `attempts` holds a partial `JudgeAttempt` for each finished
+  attempt, with its `response` and `invalid_output_reasons`, then one for the attempt in flight,
+  whose `response` is a partial `ModelResponse` holding the answer so far (`None` before the
+  answer starts). Each attempt's `request` is `None`: every request repeats the entities, so the
+  preview leaves them out, and the judgment `judge` returns keeps them. With the behaviors
+  renderers (`behaviorsRenderers` from `fxtr-view-behaviors`) registered, the step's panel shows
+  the judge's answers so far, each invalid one with what was wrong, ending in the answer being
+  written, and its row in the run's table says which attempt it is on ("attempt 2 · 1 invalid ·
+  streaming…"). When `judge` returns, the step's result takes the preview's place.
 - **`max_answers`** is how many answers the model gets, 3 by default. An answer that is not
   accepted goes back to the model with what was wrong, until it has given this many.
 - **`retry`** and **`failure_categories_to_retry`** say when a failed call is made again. By
@@ -416,7 +468,7 @@ The arguments:
   failed calls, the two multiply: pass `retry=RetryConfig(max_attempts=1)` to make each call
   once.
 
-All of these but `callback` change what a judgment can come out as. In a step, pass the ones you
+All of these but `callback` and `preview` change what a judgment can come out as. In a step, pass the ones you
 vary as step inputs, so the judgment points at the settings that produced it and the step cache
 sees each one: `sampling` in a sampling entity of the project's own, as the example does, and
 `max_answers` as a number. A setting kept in the step's code, such as `retry`, is invisible to the
@@ -440,8 +492,9 @@ send. A placeholder with no text given for it is an error.
 ### Citations
 
 The model cites an entity by the name it has in `entities`, in square brackets. With the format
-this package ships, a citation is the name, a colon and a line address. For example,
-`[run:T0B3L4]` cites transcript 0, block 3, line 4 of the entity named `run`.
+this package ships, a citation is the name, a colon, a line address and anchors. For example,
+`[run:T0B3L4 "pytest -x"]` cites the text `pytest -x` in transcript 0, block 3, line 4 of the
+entity named `run`.
 
 Put `{citation_instructions}` in the template to have this explained to the model, with the
 names your entities have.
@@ -464,7 +517,9 @@ means indexing with an entity's name, such as `results[run]`, is read as a citat
 
 To have the addresses checked, use `AGENT_RUN_LINE_CITATION_FORMAT`, from
 `behaviors.judging.agent_run_evidence`: make the field with its `schema(description=...)`
-method, which gives it the format `"citations"`, and pass it in `custom_formats`.
+method, which gives it the format `"citations"`, and pass it in `custom_formats`. It checks
+lines of an `AgentRun` or a `Transcript`. To cite lines of your own type, write a format of your
+own, as [Judging your own types](/behaviors/guides/judging-your-own-types) shows.
 
 With that format, an agent run or a transcript is cited by line. `judge` writes each one into
 the prompt with a label on every message and on every line of it:
@@ -479,24 +534,101 @@ the prompt with a label on every message and on every line of it:
 - `T0B3` is block 3 (the fourth message) of transcript 0. A transcript given by itself, not
   inside an agent run, has no transcript number: `B3`.
 - `L0`, `L1` and so on number the lines of that message. Each non-empty line of its text is a
-  line, and each tool call is one line.
+  line. A tool call is one line, unless it has an argument shown below.
 
-A citation names the entity, then a line or a run of lines:
+An argument shown below is a string argument, at any depth, that holds a newline, such as a script
+in a `bash` call, or that is longer than 200 characters, such as a long one-line command. The call's first line shows `<argument below>` in its place. The argument
+follows between tags that name its path, and each of its non-empty lines is a line of the
+message:
+
+```text
+<|L1|><tool call>bash({"command":"<argument below>","timeout":600})
+<|argument command|>
+<|L2|>cat > train.py <<'EOF'
+<|L3|>import torch
+<|L4|>EOF
+</|argument command|>
+</tool call>
+```
+
+So a citation can name part of a script.
+
+A message's reasoning is written before what the message says or does. The model's own
+reasoning is between `<reasoning>` tags, and the provider's summary is between
+`<reasoning summary by the model provider>` tags. Each non-empty line of either has an `R` label. `R` labels are
+numbered from `R0` within the message, apart from the `L` labels, so a citation of an `L` line
+names the same line whether or not the message has reasoning:
+
+```text
+<|T0B3; role: assistant|>
+<reasoning>
+<|R0|>17*23 = 391
+<|R1|>391 - 9 = 382
+</reasoning>
+<|L0|>The answer is 382.
+</|T0B3; role: assistant|>
+```
+
+A reasoning block with no text is one line with no label: `<reasoning not sent by the model
+provider>` when the provider sent no text of the reasoning, and `<reasoning redacted by the model
+provider>` when the provider withheld it. Neither can be cited. To keep reasoning from a judge, leave the reasoning blocks out
+of the transcript ([Reasoning in the
+transcript](/behaviors/guides/language-models#reasoning-in-the-transcript)).
+
+Every citation has anchors after its lines. The anchors name the part of the lines that a claim
+rests on: the first and the last characters of the part, each in double quotes, with `…` (or
+`...`) between them. The part starts where the first anchor is, in the first cited line. It ends
+where the second anchor ends, in the last cited line. One anchor alone cites exactly that text.
+The viewer highlights only the part. These citations cite parts of the `bash` call above:
+
+```text
+[run:T0B3L2 "train.py"…"'EOF'"]      part of line 2
+[run:T0B3L2-3 "train.py"…"import"]   from inside line 2 to inside line 3
+[run:T0B3L2 "train.py"]              exactly that text
+[run:T0B3L3 "import torch"]          the whole of line 3
+[run:T0B3L1-4 "<tool call>bash("…"EOF"]   the whole call
+```
+
+To cite whole lines, the first anchor is the start of the first line, and the second anchor is
+the end of the last line. An anchor is at least 5 characters long, unless it is a whole line,
+such as `EOF`. An anchor must be in its line once only, so the part is never a guess. When it
+matches more than once, the one match that cuts no word or number short is taken:
+`print('epoch 1` is the start of `print('epoch 1')`, not of `print('epoch 10')`. An anchor can
+hold brackets, but not a double quote. Brackets inside an anchor are not read as citations.
+
+Some lines have no anchor at an edge: each anchor there holds a double quote, or is in the line
+more than once. Examples are `"x"` and `abcde"abcde`. For such an edge, the anchor is empty:
+`""` as the first anchor is the start of the first cited line, and `""` as the second anchor is
+the end of the last cited line. So `[run:T0B3L0 ""…""]` cites the whole of a line like `"x"`.
+An empty anchor is accepted only when the edge has no other anchor, and the validator's message
+gives that anchor. `""` alone is not accepted. A tool call's first line often ends with a quote,
+as in `<tool call>submit({"answer":"<argument below>"})`. That whole line is
+`"<tool call>submit("…""`. When a judge copies such a line with its quotes as one anchor, the
+validator's message gives the anchors for the whole cited lines.
+
+A citation names the entity, then a line or a run of lines, then anchors:
 
 | Citation | What it cites |
 | --- | --- |
-| `[run:T0B3L1]` | Line 1 of that message |
-| `[run:T0B3L0-1]` | Lines 0 to 1 |
-| `[transcript:B3L1]` | A line of a transcript given by itself |
+| `[run:T0B3L1 "start"…"end"]` | The part of line 1 of that message from `start` to `end` |
+| `[run:T0B3L0-1 "start"…"end"]` | The part of lines 0 to 1 from `start` in line 0 to `end` in line 1 |
+| `[run:T0B3L1 "text"]` | Exactly `text`, in line 1 |
+| `[transcript:B3L1 "start"…"end"]` | A part of a line of a transcript given by itself |
+| `[run:T0B3R0-1 "start"…"end"]` | A part of reasoning lines 0 to 1 of that message. A run of lines is all `L` lines or all `R` lines |
 
 In a field of this format, every citation has to be a line or a run of lines of an agent run or
 a transcript. The format's validator sends an answer back to the model when a citation:
 
 - names a line, a block or a transcript that does not exist;
 - names a whole block (`[run:T0B3]`) or the whole entity (`[run]`);
+- has no anchors (`[run:T0B3L1]`);
 - has no entity name (`[T0B3L1]`);
 - is not well formed: nothing follows the colon (`[run:]`), there is a space before the colon
-  (`[run :T0B3L1]`), or the address starts or ends with a space (`[run: T0B3L1]`);
+  (`[run :T0B3L1]`), the address starts or ends with a space (`[run: T0B3L1]`), or no closing
+  bracket ends it (`[run:T0B3L1` at the end of a line, or a bracket outside the quotes);
+- has anchors that are not in their lines once only, or that are shorter than 5 characters and
+  not a whole line;
+- has an empty anchor at an edge of a line that has another anchor there, or `""` alone;
 - has a name that is not an entity's: `[agent_run:T0B3L1]`, or `[Run]` when the entity is
   named `run`;
 - cites anything other than an agent run or a transcript. `[rubric]` and
